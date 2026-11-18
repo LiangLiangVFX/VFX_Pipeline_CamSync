@@ -12,6 +12,9 @@ UE5.3/5.4 影视级镜头分层裂变与 Movie Render Queue (MRQ) 自动化调�
    - 每个 Job 通过 get_configuration().copy_from(preset_asset) 独立深拷贝预设配置并各自锁定专属的 output_directory；
    - 入列与拆层时自动校验并锁定每个序列的 Camera Cut 轨道绑定至当前镜头专属的 CineCameraActor。
 3. [直接替换当前版本时不删除已渲染图片 + 创建分层后 UE 内容浏览器自动定位 + Bilibili #19a3d6 图标]。
+4. [双面板零冲突共存与零白块预绘]：
+   - 与 LiangLiangUECamWorkflow 共享唯一常驻 Tk 主根 (_LL_SHARED_TK_ROOT)，支持与 AI 测距面板同时开启、独立关闭互不干扰；
+   - 采用 -alpha 0.0 离屏预绘机制，彻底消除启动白块与切换闪烁。
 -------------------------------------------------------------------------
 Author: LiangLiangArtist
 Contact: liangliangvfx@gmail.com
@@ -230,7 +233,6 @@ def ensure_mrq_render_finish_monitor_active(target_out_dir=""):
             cached_dirs.append(norm_t)
         sys._LL_LAST_RENDER_OUT_DIRS = cached_dirs
 
-    # 若之前注册的是旧版本的监控器，先强制注销并重新注册 v5.8 多镜头逐个弹出监控器
     old_handle = getattr(sys, "_LL_MRQ_MONITOR_HANDLE", None)
     old_ver = getattr(sys, "_LL_MRQ_MONITOR_VER", "")
     if old_handle is not None and old_ver == TOOL_VERSION_TAG:
@@ -259,7 +261,6 @@ def ensure_mrq_render_finish_monitor_active(target_out_dir=""):
             was_rendering = getattr(sys, "_LL_WAS_MRQ_RENDERING", False)
 
             if cur_rendering and not was_rendering:
-                # 渲染刚刚启动：记录队列中所有镜头的输出目录与初始文件数快照
                 sys._LL_WAS_MRQ_RENDERING = True
                 sys._LL_POPPED_DIRS_IN_SESSION = set()
                 groups = _extract_active_shot_groups_from_queue()
@@ -271,7 +272,6 @@ def ensure_mrq_render_finish_monitor_active(target_out_dir=""):
                     sys._LL_LAST_RENDER_OUT_DIRS = detected_dirs
                     sys._LL_LAST_RENDER_OUT_DIR = detected_dirs[-1]
 
-                # 记录启动瞬间各目录的文件修改时间基线
                 baseline_mtime = {}
                 for d_path in detected_dirs:
                     newest_t = 0.0
@@ -288,7 +288,6 @@ def ensure_mrq_render_finish_monitor_active(target_out_dir=""):
                 sys._LL_RENDER_START_MTIME = baseline_mtime
 
             elif cur_rendering and was_rendering:
-                # 渲染进行中：当检测到下一个镜头的输出目录已经开始生成新帧，说明上一个镜头已渲染完毕，立即弹出上一个镜头的文件夹！
                 groups = getattr(sys, "_LL_SHOT_GROUPS_SNAPSHOT", [])
                 popped = getattr(sys, "_LL_POPPED_DIRS_IN_SESSION", set())
                 base_mt = getattr(sys, "_LL_RENDER_START_MTIME", {})
@@ -297,7 +296,6 @@ def ensure_mrq_render_finish_monitor_active(target_out_dir=""):
                         prev_dir, _ = groups[idx]
                         if prev_dir in popped:
                             continue
-                        # 检查后续任意镜头目录是否已经产出了新渲染帧
                         next_has_new_frame = False
                         for next_idx in range(idx + 1, len(groups)):
                             nxt_dir, _ = groups[next_idx]
@@ -319,7 +317,6 @@ def ensure_mrq_render_finish_monitor_active(target_out_dir=""):
                             open_folder_in_explorer(prev_dir)
 
             elif not cur_rendering and was_rendering:
-                # 队列全部渲染结束：弹出所有尚未弹出的镜头输出目录（确保每个渲染过的镜头目录都 100% 弹出）
                 sys._LL_WAS_MRQ_RENDERING = False
                 popped = getattr(sys, "_LL_POPPED_DIRS_IN_SESSION", set())
                 all_dirs = _extract_all_output_dirs_from_active_queue() or getattr(sys, "_LL_LAST_RENDER_OUT_DIRS", [])
@@ -347,6 +344,14 @@ class UERenderLayerPipeline(object):
         self.asset_reg = unreal.AssetRegistryHelpers.get_asset_registry()
         ensure_mrq_render_finish_monitor_active()
 
+    def _is_uobject_valid(self, obj):
+        if obj is None:
+            return False
+        try:
+            return bool(unreal.SystemLibrary.is_valid(obj))
+        except Exception:
+            return False
+
     def load_config(self):
         if os.path.exists(CONFIG_FILE_PATH):
             try:
@@ -366,7 +371,7 @@ class UERenderLayerPipeline(object):
 
     def detect_project_standard_folders(self):
         world = unreal.EditorLevelLibrary.get_editor_world()
-        world_pkg = world.get_path_name().split('.')[0] if world else ""
+        world_pkg = world.get_path_name().split('.')[0] if self._is_uobject_valid(world) else ""
 
         proj_root = "/Game"
         if world_pkg.startswith("/Game/"):
@@ -425,14 +430,22 @@ class UERenderLayerPipeline(object):
     def list_all_master_sequences_in_project(self):
         result_map = {}
         try:
-            all_assets = self.asset_reg.get_all_assets()
-            for ad in all_assets:
-                cls_name = str(ad.asset_class_path.asset_name) if hasattr(ad, "asset_class_path") else str(getattr(ad, "asset_class", ""))
-                if cls_name == "LevelSequence":
-                    a_name = str(ad.asset_name)
-                    pkg_path = str(ad.package_name)
-                    if pkg_path.startswith("/Game/") and not self.is_derived_layer_sequence_name(a_name):
-                        result_map[pkg_path] = a_name
+            seq_assets = None
+            if hasattr(unreal, "TopLevelAssetPath") and hasattr(self.asset_reg, "get_assets_by_class"):
+                try:
+                    seq_assets = self.asset_reg.get_assets_by_class(
+                        unreal.TopLevelAssetPath("/Script/LevelSequence", "LevelSequence")
+                    )
+                except Exception:
+                    seq_assets = None
+            if seq_assets is None:
+                seq_assets = self.asset_reg.get_all_assets() or []
+
+            for ad in seq_assets:
+                a_name = str(ad.asset_name)
+                pkg_path = str(ad.package_name)
+                if pkg_path.startswith("/Game/") and not self.is_derived_layer_sequence_name(a_name):
+                    result_map[pkg_path] = a_name
         except Exception:
             pass
 
@@ -442,11 +455,15 @@ class UERenderLayerPipeline(object):
 
     def get_active_master_sequence(self, master_seq_path="", allow_content_browser_selection=True):
         if master_seq_path and self.asset_sub.does_asset_exist(master_seq_path):
-            return self.asset_sub.load_asset(master_seq_path)
+            loaded = self.asset_sub.load_asset(master_seq_path)
+            if self._is_uobject_valid(loaded):
+                return loaded
 
         cand_seq = None
         try:
-            cand_seq = unreal.LevelSequenceEditorBlueprintLibrary.get_current_level_sequence()
+            cur_s = unreal.LevelSequenceEditorBlueprintLibrary.get_current_level_sequence()
+            if self._is_uobject_valid(cur_s):
+                cand_seq = cur_s
         except Exception:
             pass
 
@@ -454,13 +471,13 @@ class UERenderLayerPipeline(object):
             try:
                 selected_assets = unreal.EditorUtilityLibrary.get_selected_assets()
                 for asset in selected_assets:
-                    if isinstance(asset, unreal.LevelSequence):
+                    if self._is_uobject_valid(asset) and isinstance(asset, unreal.LevelSequence):
                         cand_seq = asset
                         break
             except Exception:
                 pass
 
-        if not cand_seq:
+        if not self._is_uobject_valid(cand_seq):
             return None
 
         seq_name = cand_seq.get_name()
@@ -474,13 +491,13 @@ class UERenderLayerPipeline(object):
                     short_n = os.path.basename(ap.split('.')[0])
                     if f"cam{shot_num}" in short_n.lower() and not self.is_derived_layer_sequence_name(short_n):
                         master_cand = self.asset_sub.load_asset(ap)
-                        if master_cand:
+                        if self._is_uobject_valid(master_cand):
                             return master_cand
 
         return cand_seq
 
     def get_exact_timeline_range(self, level_seq):
-        if not level_seq:
+        if not self._is_uobject_valid(level_seq):
             return None, None, None
         start_f = int(level_seq.get_playback_start())
         end_f_exclusive = int(level_seq.get_playback_end())
@@ -488,6 +505,8 @@ class UERenderLayerPipeline(object):
         return start_f, end_f_inclusive, end_f_exclusive
 
     def parse_ep_and_shot_from_seq(self, master_seq):
+        if not self._is_uobject_valid(master_seq):
+            return "EP01", "1001"
         seq_name = master_seq.get_name()
         pkg_path = master_seq.get_path_name()
 
@@ -514,7 +533,7 @@ class UERenderLayerPipeline(object):
         try:
             asset_paths = []
             for seq_obj in (seq_objects_list or []):
-                if seq_obj:
+                if self._is_uobject_valid(seq_obj):
                     pkg_p = seq_obj.get_path_name().split('.')[0]
                     if pkg_p and pkg_p not in asset_paths:
                         asset_paths.append(pkg_p)
@@ -530,7 +549,7 @@ class UERenderLayerPipeline(object):
         确保当前序列的 Camera Cut Track 严格绑定到当前镜头号 (如 2220 / 2180) 对应的 CineCameraActor，
         防止多镜头切换或拆层时串用其他镜头的相机视角。
         """
-        if not level_seq or not shot_num:
+        if not self._is_uobject_valid(level_seq) or not shot_num:
             return
         try:
             target_cam_binding = None
@@ -542,7 +561,9 @@ class UERenderLayerPipeline(object):
                     break
 
             if not target_cam_binding:
-                for act in self.actor_sub.get_all_level_actors():
+                for act in (self.actor_sub.get_all_level_actors() or []):
+                    if not self._is_uobject_valid(act):
+                        continue
                     if isinstance(act, (unreal.CineCameraActor, unreal.CameraActor)):
                         lbl = act.get_actor_label().lower()
                         if shot_str in lbl:
@@ -617,13 +638,13 @@ class UERenderLayerPipeline(object):
 
     def organize_sublevels_in_levels_panel(self, light_level_names=None):
         world = unreal.EditorLevelLibrary.get_editor_world()
-        if not world:
+        if not self._is_uobject_valid(world):
             return
 
         cand_names = list(light_level_names or [])
         try:
-            for lvl in unreal.EditorLevelUtils.get_levels(world):
-                if lvl and lvl.get_outer():
+            for lvl in (unreal.EditorLevelUtils.get_levels(world) or []):
+                if self._is_uobject_valid(lvl) and self._is_uobject_valid(lvl.get_outer()):
                     sn = lvl.get_outer().get_name()
                     low = sn.lower()
                     if any(k in low for k in ("_lgt", "env", "key", "sky", "fog", "fill")) and "scence" not in low and "scene" not in low:
@@ -637,15 +658,14 @@ class UERenderLayerPipeline(object):
                 continue
             try:
                 stream_lvl = unreal.GameplayStatics.get_streaming_level(world, unreal.Name(sub_name))
-                if stream_lvl and hasattr(stream_lvl, "set_folder_path"):
+                if self._is_uobject_valid(stream_lvl) and hasattr(stream_lvl, "set_folder_path"):
                     stream_lvl.set_folder_path(unreal.Name("Light"))
             except Exception:
                 pass
 
     def scan_mounted_and_folder_sublevels(self, custom_light_dir="", custom_scence_dir=""):
         world = unreal.EditorLevelLibrary.get_editor_world()
-        world_name = world.get_name() if world else "DefaultWorld"
-        world_pkg = world.get_path_name().split('.')[0] if world else ""
+        world_name = world.get_name() if self._is_uobject_valid(world) else "DefaultWorld"
 
         std_dirs = self.detect_project_standard_folders()
         light_dir = custom_light_dir.strip() if custom_light_dir.strip() else std_dirs["light_dir"]
@@ -654,39 +674,51 @@ class UERenderLayerPipeline(object):
         mounted_sublevels = []
         try:
             persistent_name = world_name.lower()
-            # 1. 抓取主关卡已加载的子关卡
-            levels = unreal.EditorLevelUtils.get_levels(world)
-            for lvl in levels:
-                outer = lvl.get_outer()
-                if outer:
-                    short_name = outer.get_name()
-                    if short_name.lower() != persistent_name and self._is_valid_sublevel_name(short_name) and short_name not in mounted_sublevels:
-                        mounted_sublevels.append(short_name)
-            # 2. 补充抓取主关卡挂载的流送子关卡（防止关卡在 Levels 面板暂时未加载被遗漏）
-            if hasattr(world, "get_streaming_levels"):
-                for sl in (world.get_streaming_levels() or []):
-                    try:
-                        pkg_n = str(sl.get_world_asset_package_name()).split('/')[-1].split('.')[0]
-                        if pkg_n and pkg_n.lower() != persistent_name and self._is_valid_sublevel_name(pkg_n) and pkg_n not in mounted_sublevels:
-                            mounted_sublevels.append(pkg_n)
-                    except Exception:
-                        pass
+            if self._is_uobject_valid(world):
+                levels = unreal.EditorLevelUtils.get_levels(world) or []
+                for lvl in levels:
+                    if not self._is_uobject_valid(lvl):
+                        continue
+                    outer = lvl.get_outer()
+                    if self._is_uobject_valid(outer):
+                        short_name = outer.get_name()
+                        if short_name.lower() != persistent_name and self._is_valid_sublevel_name(short_name) and short_name not in mounted_sublevels:
+                            mounted_sublevels.append(short_name)
+                if hasattr(world, "get_streaming_levels"):
+                    for sl in (world.get_streaming_levels() or []):
+                        if not self._is_uobject_valid(sl):
+                            continue
+                        try:
+                            pkg_n = str(sl.get_world_asset_package_name()).split('/')[-1].split('.')[0]
+                            if pkg_n and pkg_n.lower() != persistent_name and self._is_valid_sublevel_name(pkg_n) and pkg_n not in mounted_sublevels:
+                                mounted_sublevels.append(pkg_n)
+                        except Exception:
+                            pass
         except Exception:
             pass
 
         level_actor_features = {ln: set() for ln in mounted_sublevels}
-        if mounted_sublevels:
+        ambiguous_sublevels = [
+            ln for ln in mounted_sublevels
+            if not any(k in ln.lower() for k in ("scence", "scene", "_geo", "_bg", "heightfog", "expfog", "sky", "env", "key", "fill", "fog"))
+        ]
+        if ambiguous_sublevels:
             try:
-                for act in self.actor_sub.get_all_level_actors():
-                    outer_lvl = act.get_outer()
-                    if not outer_lvl or not outer_lvl.get_outer():
+                for act in (self.actor_sub.get_all_level_actors() or []):
+                    if not self._is_uobject_valid(act):
                         continue
-                    lvl_short = outer_lvl.get_outer().get_name()
-                    if lvl_short not in level_actor_features:
+                    try:
+                        outer_lvl = act.get_outer()
+                        if not self._is_uobject_valid(outer_lvl) or not self._is_uobject_valid(outer_lvl.get_outer()):
+                            continue
+                        lvl_short = outer_lvl.get_outer().get_name()
+                        if lvl_short not in ambiguous_sublevels:
+                            continue
+                        role_key = self._classify_single_actor_role(act)
+                        if role_key:
+                            level_actor_features[lvl_short].add(role_key)
+                    except Exception:
                         continue
-                    role_key = self._classify_single_actor_role(act)
-                    if role_key:
-                        level_actor_features[lvl_short].add(role_key)
             except Exception:
                 pass
 
@@ -695,7 +727,6 @@ class UERenderLayerPipeline(object):
             "heightfog": [], "fill": [], "fog": [], "others": []
         }
 
-        # 候选全集严格等于主关卡下真实挂载的子关卡，绝不混入磁盘无关资产
         all_candidate_names = list(mounted_sublevels)
 
         for lname in all_candidate_names:
@@ -754,12 +785,15 @@ class UERenderLayerPipeline(object):
         return all_candidate_names, classified, light_dir, scence_dir
 
     def _classify_single_actor_role(self, act):
-        if not act:
+        if not self._is_uobject_valid(act):
             return None
 
-        cls_name = act.get_class().get_name().lower()
-        act_label = act.get_actor_label().lower()
-        folder_path = str(act.get_folder_path()).lower() if hasattr(act, "get_folder_path") else ""
+        try:
+            cls_name = act.get_class().get_name().lower()
+            act_label = act.get_actor_label().lower()
+            folder_path = str(act.get_folder_path()).lower() if hasattr(act, "get_folder_path") else ""
+        except Exception:
+            return None
 
         if "!cam" in folder_path or "cam" in folder_path:
             return None
@@ -791,7 +825,7 @@ class UERenderLayerPipeline(object):
 
     def create_or_mount_light_sublevels(self, prefix_str="night_", light_dir="", scence_dir="", auto_move_lights_and_fog=False):
         world = unreal.EditorLevelLibrary.get_editor_world()
-        if not world:
+        if not self._is_uobject_valid(world):
             return False, "无法获取当前打开的关卡世界！"
 
         world_pkg_path = world.get_path_name().split('.')[0]
@@ -811,8 +845,8 @@ class UERenderLayerPipeline(object):
 
         existing_level_objs = {}
         try:
-            for lvl in unreal.EditorLevelUtils.get_levels(world):
-                if lvl and lvl.get_outer():
+            for lvl in (unreal.EditorLevelUtils.get_levels(world) or []):
+                if self._is_uobject_valid(lvl) and self._is_uobject_valid(lvl.get_outer()):
                     existing_level_objs[lvl.get_outer().get_name().lower()] = lvl
         except Exception:
             pass
@@ -849,7 +883,7 @@ class UERenderLayerPipeline(object):
 
             try:
                 lvl_stream = unreal.EditorLevelUtils.create_new_streaming_level(streaming_cls, sub_pkg_path, False)
-                if lvl_stream and hasattr(lvl_stream, "set_folder_path"):
+                if self._is_uobject_valid(lvl_stream) and hasattr(lvl_stream, "set_folder_path"):
                     try:
                         lvl_stream.set_folder_path(unreal.Name("Light"))
                     except Exception:
@@ -866,8 +900,8 @@ class UERenderLayerPipeline(object):
         if auto_move_lights_and_fog:
             level_obj_by_role = {}
             try:
-                for lvl in unreal.EditorLevelUtils.get_levels(world):
-                    if lvl and lvl.get_outer():
+                for lvl in (unreal.EditorLevelUtils.get_levels(world) or []):
+                    if self._is_uobject_valid(lvl) and self._is_uobject_valid(lvl.get_outer()):
                         short_n = lvl.get_outer().get_name().lower()
                         for role_key, base_suffix, _, _, _ in light_roles:
                             if short_n == f"{clean_prefix}{base_suffix}".lower():
@@ -878,9 +912,11 @@ class UERenderLayerPipeline(object):
             persistent_name = world.get_name().lower()
             actors_by_role = {spec[0]: [] for spec in light_roles}
 
-            for act in self.actor_sub.get_all_level_actors():
+            for act in (self.actor_sub.get_all_level_actors() or []):
+                if not self._is_uobject_valid(act):
+                    continue
                 outer_lvl = act.get_outer()
-                if not outer_lvl or not outer_lvl.get_outer():
+                if not self._is_uobject_valid(outer_lvl) or not self._is_uobject_valid(outer_lvl.get_outer()):
                     continue
                 if outer_lvl.get_outer().get_name().lower() != persistent_name:
                     continue
@@ -916,7 +952,7 @@ class UERenderLayerPipeline(object):
 
     def save_sublevel_mapping_for_current_world(self, custom_mapping_dict):
         world = unreal.EditorLevelLibrary.get_editor_world()
-        world_name = world.get_name() if world else "DefaultWorld"
+        world_name = world.get_name() if self._is_uobject_valid(world) else "DefaultWorld"
         cfg = self.load_config()
         if "world_sublevel_map" not in cfg:
             cfg["world_sublevel_map"] = {}
@@ -929,7 +965,7 @@ class UERenderLayerPipeline(object):
     def _get_existing_command_names_in_asset(self, asset_obj, cvar_lib=None):
         """直接从 ConsoleVariablesAsset 本体读取命令名，避免 get_list_of_commands_from_preset 元组解析错误"""
         cmd_names = []
-        if not asset_obj:
+        if not self._is_uobject_valid(asset_obj):
             return cmd_names
 
         if hasattr(asset_obj, "get_saved_commands_as_string_array"):
@@ -948,7 +984,7 @@ class UERenderLayerPipeline(object):
 
     def _is_cvar_asset_exact_match(self, asset_obj, expected_dict, cvar_lib=None):
         """严格校验资产内是否【只有】指定的 4 个雾气参数，且每个参数的数值完全一致"""
-        if not asset_obj or not hasattr(asset_obj, "get_saved_commands_as_string_array"):
+        if not self._is_uobject_valid(asset_obj) or not hasattr(asset_obj, "get_saved_commands_as_string_array"):
             return False
 
         try:
@@ -1006,11 +1042,9 @@ class UERenderLayerPipeline(object):
             plugin_cvar_path = f"/CamWorkflowTools/CVarPresets/{asset_name}"
             asset_obj = None
 
-            # 1. 优先加载工程目录已有的 CVar 预设
             if self.asset_sub.does_asset_exist(pkg_path):
                 asset_obj = self.asset_sub.load_asset(pkg_path)
 
-            # 2. 若工程目录尚无该资产，优先从插件内置目录 (/CamWorkflowTools/CVarPresets) 直接复制或加载（零崩溃）
             if not asset_obj and self.asset_sub.does_asset_exist(plugin_cvar_path):
                 try:
                     asset_obj = self.asset_sub.duplicate_asset(plugin_cvar_path, pkg_path)
@@ -1024,7 +1058,6 @@ class UERenderLayerPipeline(object):
                     created_assets[key] = asset_obj
                     continue
 
-            # 3. 兜底：若插件目录也未找到，才动态新建
             if not asset_obj and cvar_factory_cls:
                 try:
                     asset_obj = self.asset_tools.create_asset(asset_name, target_folder, cvar_cls, cvar_factory_cls())
@@ -1034,27 +1067,21 @@ class UERenderLayerPipeline(object):
             if not asset_obj:
                 continue
 
-            # 若资产内已经精确包含这 4 个雾气参数与对应数值，直接复用，不触碰 cvar_lib（不弹窗也绝不崩溃）
             is_clean_and_exact = self._is_cvar_asset_exact_match(asset_obj, cvar_dict, cvar_lib)
 
             if not is_clean_and_exact and cvar_lib:
                 try:
                     existing_cmd_names = self._get_existing_command_names_in_asset(asset_obj)
 
-                    # 1. 先清空 asset_obj 本体保存的旧命令列表
                     if hasattr(asset_obj, "replace_saved_commands"):
                         try:
                             asset_obj.replace_saved_commands([])
                         except Exception:
                             pass
 
-                    # 2. 【核心防崩】先将已清空的 asset_obj 载入 ConsoleVariablesEditor：
-                    #    既初始化 C++ 底层 TSharedPtr 智能指针（100% 根除 SharedPointer.h:1113 崩溃），
-                    #    又用空资产冲掉编辑器内存里残留的 MRQ 画质变量
                     if hasattr(cvar_lib, "load_preset_into_console_variables_editor"):
                         cvar_lib.load_preset_into_console_variables_editor(asset_obj)
 
-                    # 3. 兜底清理可能残留在当前预设列表中的污染变量
                     cmds_to_purge = set(existing_cmd_names) | set(POLLUTED_MRQ_CVARS) | expected_keys_set
                     if hasattr(cvar_lib, "remove_command_from_current_preset"):
                         for bad_cmd in cmds_to_purge:
@@ -1064,18 +1091,15 @@ class UERenderLayerPipeline(object):
                                 except Exception:
                                     pass
 
-                    # 4. 逐条写入完整的 4 个雾气参数与数值 (格式: "ShowFlag.xxx 0" 或 "ShowFlag.xxx 2")
                     for cv_k, cv_v in cvar_dict.items():
                         cmd_key = str(cv_k).strip()
                         val_int = int(cv_v)
                         if hasattr(cvar_lib, "add_validated_command_to_current_preset"):
                             cvar_lib.add_validated_command_to_current_preset(f"{cmd_key} {val_int}")
 
-                    # 5. 将只含 4 个雾气参数的列表写回 asset_obj
                     if hasattr(cvar_lib, "copy_current_list_to_asset"):
                         cvar_lib.copy_current_list_to_asset(asset_obj)
 
-                    # 6. 白名单复核：剔除任何非 4 个 ShowFlag 的残留项
                     final_cmds = self._get_existing_command_names_in_asset(asset_obj)
                     for cmd_n in final_cmds:
                         if cmd_n not in expected_keys_set and hasattr(asset_obj, "remove_console_variable"):
@@ -1095,7 +1119,6 @@ class UERenderLayerPipeline(object):
 
             created_assets[key] = asset_obj
 
-        # 7. 结束后将当前编辑器视口的 4 个 ShowFlag 还原为默认状态 (2)
         if any_written:
             try:
                 world = unreal.EditorLevelLibrary.get_editor_world()
@@ -1149,7 +1172,9 @@ class UERenderLayerPipeline(object):
 
     def hide_alignment_actors_in_game(self):
         try:
-            for act in self.actor_sub.get_all_level_actors():
+            for act in (self.actor_sub.get_all_level_actors() or []):
+                if not self._is_uobject_valid(act):
+                    continue
                 label = act.get_actor_label()
                 if "ImagePlate" in label or "SM_Ref" in label:
                     act.set_actor_hidden_in_game(True)
@@ -1257,38 +1282,29 @@ class UERenderLayerPipeline(object):
 
     def list_all_mrq_config_assets(self):
         found_paths = []
-
         try:
-            all_assets = self.asset_reg.get_all_assets()
-            for ad in all_assets:
-                cls_str = str(getattr(ad, "asset_class_path", getattr(ad, "asset_class", ""))).lower()
-                a_name = str(ad.asset_name).lower()
-                if ("moviepipeline" in cls_str and "config" in cls_str) or "renderset" in a_name:
-                    pkg_p = str(ad.package_name)
-                    if pkg_p not in found_paths and not pkg_p.startswith("/Engine/"):
-                        found_paths.append(pkg_p)
+            if hasattr(unreal, "TopLevelAssetPath") and hasattr(self.asset_reg, "get_assets_by_class"):
+                for cls_name in ("MoviePipelinePrimaryConfig", "MoviePipelineMasterConfig", "MoviePipelineShotConfig"):
+                    try:
+                        cfg_assets = self.asset_reg.get_assets_by_class(
+                            unreal.TopLevelAssetPath("/Script/MovieRenderPipelineCore", cls_name)
+                        ) or []
+                        for ad in cfg_assets:
+                            pkg_p = str(ad.package_name)
+                            if pkg_p and not pkg_p.startswith("/Engine/") and pkg_p not in found_paths:
+                                found_paths.append(pkg_p)
+                    except Exception:
+                        pass
         except Exception:
             pass
 
-        search_roots = [("/Game", os.path.normpath(unreal.Paths.project_content_dir()).replace('\\', '/'))]
-        plugins_dir = os.path.normpath(unreal.Paths.project_plugins_dir()).replace('\\', '/')
-        if os.path.exists(plugins_dir):
-            for p_folder in os.listdir(plugins_dir):
-                p_content = os.path.join(plugins_dir, p_folder, "Content").replace('\\', '/')
-                if os.path.isdir(p_content):
-                    search_roots.append((f"/{p_folder}", p_content))
-
-        for mount_prefix, disk_root in search_roots:
-            if not os.path.exists(disk_root):
-                continue
-            for root, dirs, files in os.walk(disk_root):
-                for f in files:
-                    if f.lower().endswith(".uasset") and "renderset" in f.lower():
-                        short_name = os.path.splitext(f)[0]
-                        rel_dir = os.path.relpath(root, disk_root).replace('\\', '/')
-                        pkg_path = f"{mount_prefix}/{short_name}" if rel_dir == "." else f"{mount_prefix}/{rel_dir}/{short_name}"
-                        if pkg_path not in found_paths:
-                            found_paths.append(pkg_path)
+        for plug_p in (
+            "/CamWorkflowTools/RenderConfig/AOV_RenderSet",
+            "/CamWorkflowTools/RenderConfig/AOV_RenderSet_ID_ACTOR",
+            "/CamWorkflowTools/RenderConfig/AOV_RenderSet_ID_Material",
+        ):
+            if self.asset_sub.does_asset_exist(plug_p) and plug_p not in found_paths:
+                found_paths.append(plug_p)
 
         found_paths.sort()
         return found_paths
@@ -1307,7 +1323,6 @@ class UERenderLayerPipeline(object):
         cfg = self.load_config()
         all_cand_paths = self.list_all_mrq_config_assets()
 
-        # 插件内置的三大标准预设路径 (Plugins/CamWorkflowTools/Content/RenderConfig)
         plugin_default_presets = {
             "beauty":      "/CamWorkflowTools/RenderConfig/AOV_RenderSet",
             "id_actor":    "/CamWorkflowTools/RenderConfig/AOV_RenderSet_ID_ACTOR",
@@ -1342,13 +1357,11 @@ class UERenderLayerPipeline(object):
         saved_presets = {} if force_rescan else dict(cfg.get("mrq_preset_paths", {}))
 
         for k in ["beauty", "id_actor", "id_material"]:
-            # 1. 若本地已有有效配置且资产存在，则优先使用
             if not force_rescan and has_saved_dict and k in saved_presets:
                 sp = str(saved_presets.get(k, "")).strip()
                 if sp and sp.startswith("/") and self.asset_sub.does_asset_exist(sp):
                     presets[k] = self.asset_sub.load_asset(sp)
 
-            # 2. 若未绑定或换了新工程原路径不存在，优先绑定插件内置的 /CamWorkflowTools/RenderConfig 预设
             if presets[k] is None:
                 plug_p = plugin_default_presets.get(k, "")
                 if plug_p and self.asset_sub.does_asset_exist(plug_p):
@@ -1357,7 +1370,6 @@ class UERenderLayerPipeline(object):
                         presets[k] = loaded
                         saved_presets[k] = plug_p
 
-            # 3. 若插件默认名微调，则在扫描到的全部候选中按名称自动匹配
             if presets[k] is None:
                 for pkg_p in all_cand_paths:
                     role_k = self._classify_preset_key_by_name(pkg_p)
@@ -1505,7 +1517,6 @@ class UERenderLayerPipeline(object):
         try:
             executor = self.mrq_sub.render_queue_with_executor(unreal.MoviePipelinePIEExecutor)
             if executor:
-                # 1. 绑定单任务完成回调：每个镜头 Sequence 渲染完成时，立即弹出该镜头的输出文件夹
                 if hasattr(executor, "on_individual_job_finished_delegate"):
                     def _on_single_job_done(job_obj, success):
                         try:
@@ -1524,7 +1535,6 @@ class UERenderLayerPipeline(object):
                     except Exception:
                         pass
 
-                # 2. 绑定全部完成回调：兜底确保队列里所有已渲染镜头的输出目录均已弹出
                 if hasattr(executor, "on_executor_finished_delegate"):
                     def _on_exec_done(exec_obj, success):
                         sys._LL_WAS_MRQ_RENDERING = False
@@ -1613,7 +1623,6 @@ class UERenderLayerPipeline(object):
         cfg = self.load_config()
         shot_key = f"{ep.upper()}_{shot}"
 
-        # 1. 优先读取已直接绑定的 shot_ue_root_map
         ue_root_map = cfg.get("shot_ue_root_map", {})
         saved_ue_dir = str(ue_root_map.get(shot_key, "")).strip()
         if saved_ue_dir:
@@ -1622,7 +1631,6 @@ class UERenderLayerPipeline(object):
             if os.path.exists(parent_check):
                 return norm_s
 
-        # 2. 读取 LiangLiangUECamWorkflow 保存的 shot_disk_map
         shot_map = cfg.get("shot_disk_map", {})
         fbx_path = str(shot_map.get(shot_key, "")).strip()
         if not fbx_path:
@@ -1637,8 +1645,7 @@ class UERenderLayerPipeline(object):
                 self.save_linked_ue_output_root(ep, shot, derived)
                 return derived
 
-        # 3. 从母版序列同目录的 bg/epXX_camXXXX_bg (ImgMediaSource) 提取路径
-        if master_seq:
+        if self._is_uobject_valid(master_seq):
             try:
                 seq_pkg = master_seq.get_path_name().split('.')[0]
                 shot_folder = os.path.dirname(seq_pkg)
@@ -1656,7 +1663,6 @@ class UERenderLayerPipeline(object):
             except Exception:
                 pass
 
-        # 4. 从 last_ue_root_dir 或 last_fbx_path 跨镜头自动替换 ep 与 shot
         for fallback_raw in (cfg.get("last_ue_root_dir", ""), cfg.get("last_fbx_path", "")):
             if not fallback_raw:
                 continue
@@ -1697,15 +1703,6 @@ class UERenderLayerPipeline(object):
         return False
 
     def resolve_and_create_publish_render_dir(self, ep, shot, custom_ue_dir="", force_new_version=True, seq_names_to_clean=None, master_seq=None):
-        """
-        精准版本控制核心算法：
-        - 扫描 publish/ 下所有 vXXX 目录，区分【已有渲染图的版本 (populated_versions)】与【未渲染的空版本目录 (empty_versions)】；
-        - 当选择【直接替换当前版本 (force_new_version=False)】时：
-          自动清理掉排在后面的未渲染空版本文件夹 (如之前点递增产生但没渲染的空 v002)，
-          100% 锁定回已经有图的当前版本 (如 v001)，且【不删除已有的渲染图素材】，待真正点击渲染时由 UE 直接覆盖！
-        - 当选择【自动递增新版本 (force_new_version=True)】时：
-          基于已有渲染图的最高版本 (如 v001) 递增为 v002；若 v001 尚无图片则保持 v001。
-        """
         ue_root_dir = ""
 
         if custom_ue_dir and str(custom_ue_dir).strip():
@@ -1720,7 +1717,11 @@ class UERenderLayerPipeline(object):
         if not ue_root_dir:
             import tkinter as tk
             from tkinter import filedialog
-            chosen = filedialog.askdirectory(title=f"未检测到相机联动路径，请指定一次 Shot {shot} 的 ue 输出目录 (指定后将自动永久记住)")
+            parent_w = getattr(sys, "_LL_RENDER_TK_WIN", None) or getattr(sys, "_LL_SHARED_TK_ROOT", None)
+            chosen = filedialog.askdirectory(
+                parent=parent_w,
+                title=f"未检测到相机联动路径，请指定一次 Shot {shot} 的 ue 输出目录 (指定后将自动永久记住)"
+            )
             if not chosen:
                 return ""
             ue_root_dir = self._strip_publish_or_version_suffix(chosen)
@@ -1861,6 +1862,14 @@ class UERenderLayerPipeline(object):
         if hasattr(queue, "set_is_dirty"):
             queue.set_is_dirty(False)
 
+        # 重新打开母版序列，避免 Sequencer 处于关闭空置状态引发后续面板读取异常
+        try:
+            reopened_master = self.asset_sub.load_asset(master_pkg_path)
+            if self._is_uobject_valid(reopened_master):
+                unreal.LevelSequenceEditorBlueprintLibrary.open_level_sequence(reopened_master)
+        except Exception:
+            pass
+
         self.sync_content_browser_to_sequences([s for s, _, _ in queued_items], shot_folder=shot_folder)
 
         total_jobs_in_q = len(queue.get_jobs())
@@ -1894,32 +1903,28 @@ class UERenderLayerPipeline(object):
         all_levels, cls_lvls, _, _ = self.scan_mounted_and_folder_sublevels()
         if custom_sublevel_map is not None:
             for k, v_list in custom_sublevel_map.items():
-                # 过滤：只有属于当前主关卡真实挂载的子关卡才允许传入
                 clean_v = [x for x in v_list if self._is_valid_sublevel_name(x) and x in all_levels]
                 cls_lvls[k] = clean_v
             self.save_sublevel_mapping_for_current_world(cls_lvls)
 
-        # 1. 严格只抓取当前主关卡中真实挂载加载的子关卡
         world = unreal.EditorLevelLibrary.get_editor_world()
-        persistent_name = world.get_name().lower() if world else ""
+        persistent_name = world.get_name().lower() if self._is_uobject_valid(world) else ""
         mounted_only = []
         try:
-            for lvl in unreal.EditorLevelUtils.get_levels(world):
-                if lvl and lvl.get_outer():
+            for lvl in (unreal.EditorLevelUtils.get_levels(world) or []):
+                if self._is_uobject_valid(lvl) and self._is_uobject_valid(lvl.get_outer()):
                     sn = lvl.get_outer().get_name()
                     if sn.lower() != persistent_name and self._is_valid_sublevel_name(sn) and sn not in mounted_only:
                         mounted_only.append(sn)
         except Exception:
             pass
 
-        # 2. 汇总用户在 UI 面板映射的所有有效关卡
         user_specified = []
         for v_list in cls_lvls.values():
             for ln in v_list:
                 if ln and self._is_valid_sublevel_name(ln) and ln not in user_specified:
                     user_specified.append(ln)
 
-        # 3. 显隐轨道受控全集 = 仅【主关卡真实子关卡】+【用户指定关卡】，彻底排除磁盘未挂载关卡
         all_levels = list(dict.fromkeys(mounted_only + user_specified))
 
         light_lvls_flat = []
@@ -1943,7 +1948,6 @@ class UERenderLayerPipeline(object):
         if not render_out_dir:
             return False, "未指定有效的 publish 输出目录。"
 
-        # 防崩保护：在删除和同名复制当前镜头序列前，先关闭当前打开的 Sequencer 并只移除当前镜头在队列中的旧引用
         try:
             unreal.LevelSequenceEditorBlueprintLibrary.close_level_sequence()
         except Exception:
@@ -2084,6 +2088,14 @@ class UERenderLayerPipeline(object):
         if hasattr(queue, "set_is_dirty"):
             queue.set_is_dirty(False)
 
+        # 创建分层时执行过 close_level_sequence()，此处重新打开母版序列，防止后续点开 AI 测距面板读到空指针崩溃
+        try:
+            reopened_master = self.asset_sub.load_asset(master_pkg_path)
+            if self._is_uobject_valid(reopened_master):
+                unreal.LevelSequenceEditorBlueprintLibrary.open_level_sequence(reopened_master)
+        except Exception:
+            pass
+
         self.sync_content_browser_to_sequences([s for s, _, _, _ in queued_jobs_info], shot_folder=shot_folder)
 
         total_jobs_in_q = len(queue.get_jobs())
@@ -2099,36 +2111,230 @@ class UERenderLayerPipeline(object):
             f"【本次入列序列与绑定预设核对 (共 {len(queued_jobs_info)} 层)】\n" + "\n".join(summary_lines)
         )
         return True, msg
-
-
 # =========================================================================
-# 原生暗黑标题栏 + 纯净无蓝框自定义图标 & 跨 reload 单例窗口管理
+# 原生暗黑标题栏 + 零白框离屏合成 (DWM Cloak + Alpha 0.0 + 共享单根 Toplevel)
 # =========================================================================
-def _enable_windows_dark_titlebar_and_pure_icon(tk_win):
-    import tkinter as tk
-
+def _get_top_win32_hwnd(tk_win):
+    """获取 Tkinter 窗口对应的真实 Win32 顶层包装句柄"""
     try:
-        tk_win.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(tk_win.winfo_id())
-        if not hwnd:
-            hwnd = tk_win.winfo_id()
-        dark_val = ctypes.c_int(1)
-        for attr_id in (20, 19):
+        wid = tk_win.winfo_id()
+        parent_hwnd = ctypes.windll.user32.GetParent(wid)
+        return parent_hwnd if parent_hwnd else wid
+    except Exception:
+        return 0
+
+
+def _disable_dwm_rl_window_transitions(tk_win):
+    """关闭 DWM 最小化/恢复时的黑底缩放过渡动画 (属性 3)，恢复即刻完整显示"""
+    try:
+        hwnd = _get_top_win32_hwnd(tk_win)
+        if hwnd:
+            disable_anim = ctypes.c_int(1)
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, attr_id, ctypes.byref(dark_val), ctypes.sizeof(dark_val)
+                hwnd, 3, ctypes.byref(disable_anim), ctypes.sizeof(disable_anim)
             )
     except Exception:
         pass
 
+
+def _set_win32_rl_alpha_fast(tk_win, alpha_byte=255):
+    """纯 Win32 快速设置分层窗口透明度 (0~255)，不经过 Tcl 命令栈"""
+    try:
+        hwnd = _get_top_win32_hwnd(tk_win)
+        if hwnd:
+            ctypes.windll.user32.SetLayeredWindowAttributes(hwnd, 0, int(alpha_byte), 2)
+    except Exception:
+        pass
+
+
+def _restore_rl_tk_window_smoothly(tk_win):
+    """从任务栏最小化或隐藏恢复时：先在不可见状态同步完成全部子控件重绘与 GDI 刷新，再瞬间显形"""
+    try:
+        if tk_win is None or not tk_win.winfo_exists():
+            return
+        _set_win32_rl_alpha_fast(tk_win, 1)
+        hwnd = _get_top_win32_hwnd(tk_win)
+        if hwnd:
+            ctypes.windll.user32.RedrawWindow(hwnd, None, None, 0x0585)
+        tk_win.update()
+        tk_win.update_idletasks()
+        try:
+            ctypes.windll.gdi32.GdiFlush()
+        except Exception:
+            pass
+        _set_win32_rl_alpha_fast(tk_win, 255)
+        tk_win._ll_was_minimized = False
+    except Exception:
+        _set_win32_rl_alpha_fast(tk_win, 255)
+
+
+def _set_win32_window_cloaked(tk_win, cloaked=True):
+    """使用 Windows DWM Cloak (属性 13) 在离屏渲染完成前隐藏窗口合成，杜绝白框闪烁"""
+    try:
+        hwnd = _get_top_win32_hwnd(tk_win)
+        if not hwnd:
+            return
+        val = ctypes.c_int(1 if cloaked else 0)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd, 13, ctypes.byref(val), ctypes.sizeof(val)
+        )
+    except Exception:
+        pass
+
+
+def _keep_tk_image_alive(img_obj):
+    """全局强引用池：防止任何 PhotoImage 被 Python GC 回收引发 Tcl_Interp 崩溃"""
+    if img_obj is None:
+        return
+    pool = getattr(sys, "_LL_ICON_KEEPALIVE_LIST", None)
+    if pool is None:
+        pool = []
+        sys._LL_ICON_KEEPALIVE_LIST = pool
+    if img_obj not in pool:
+        pool.append(img_obj)
+
+
+def _defer_rl_tk_action(fn):
+    """将 UI 动作延后至下一帧 Slate Tick 顶层执行，100% 避开 Tkinter 回调栈内 tcl_tstate==NULL 崩溃"""
+    if not callable(fn):
+        return
+    q = getattr(sys, "_LL_DEFERRED_TK_ACTIONS", None)
+    if q is None:
+        q = []
+        sys._LL_DEFERRED_TK_ACTIONS = q
+    q.append(fn)
+
+
+def _flush_deferred_rl_tk_actions():
+    q = getattr(sys, "_LL_DEFERRED_TK_ACTIONS", None)
+    if not q:
+        return
+    batch = list(q)
+    q.clear()
+    for fn in batch:
+        try:
+            fn()
+        except Exception as exc:
+            print(f"[RenderLayer] 延迟 UI 动作提示: {exc}")
+
+
+def _retire_tk_window_safely(win_obj):
+    """用隐藏+常驻池替代 .destroy()，彻底阻断 tk86t PythonCmdDelete 触发 NULL tstate 闪退"""
+    if win_obj is None:
+        return
+    pool = getattr(sys, "_LL_RETIRED_TK_WINDOWS", None)
+    if pool is None:
+        pool = []
+        sys._LL_RETIRED_TK_WINDOWS = pool
+    try:
+        if win_obj.winfo_exists():
+            try:
+                win_obj.grab_release()
+            except Exception:
+                pass
+            win_obj.withdraw()
+            if win_obj not in pool:
+                pool.append(win_obj)
+    except Exception:
+        pass
+
+
+def _keep_tk_vars_alive(*vars_or_dicts):
+    """将 StringVar/BooleanVar 放入全局强引用池，禁止循环 GC 在 Tcl 事件中途回收变量"""
+    pool = getattr(sys, "_LL_TK_VAR_KEEPALIVE_POOL", None)
+    if pool is None:
+        pool = []
+        sys._LL_TK_VAR_KEEPALIVE_POOL = pool
+    for item in vars_or_dicts:
+        if item is not None and item not in pool:
+            pool.append(item)
+
+
+def _acquire_render_shared_tk_root():
+    import tkinter as tk
+    if not getattr(sys, "_LL_TK_GC_HOOK_INSTALLED", False):
+        try:
+            tk.Variable.__del__ = lambda self: None
+            tk.Image.__del__ = lambda self: None
+            tk.Misc.deletecommand = lambda self, name: None
+            tk.Misc.destroy = lambda self: None
+
+            def _safe_widget_destroy(self):
+                try:
+                    if isinstance(self, (tk.Toplevel, tk.Tk)):
+                        _retire_tk_window_safely(self)
+                    else:
+                        pool = getattr(sys, "_LL_RETIRED_TK_WINDOWS", None)
+                        if pool is None:
+                            pool = []
+                            sys._LL_RETIRED_TK_WINDOWS = pool
+                        if self not in pool:
+                            pool.append(self)
+                except Exception:
+                    pass
+
+            tk.BaseWidget.destroy = _safe_widget_destroy
+            tk.Tk.destroy = _safe_widget_destroy
+            sys._LL_TK_GC_HOOK_INSTALLED = True
+        except Exception:
+            pass
+
+    root = getattr(sys, "_LL_SHARED_TK_ROOT", None)
+    if root is not None:
+        try:
+            if root.winfo_exists():
+                tk._default_root = root
+                return root
+        except Exception:
+            pass
+
+    root = tk.Tk()
+    try:
+        root.withdraw()
+        root.geometry("1x1+0+0")
+    except Exception:
+        pass
+
+    tk._default_root = root
+    sys._LL_SHARED_TK_ROOT = root
+    sys._LL_IMMORTAL_TK_ROOT = root
+    return root
+
+
+def _enable_windows_dark_titlebar_and_pure_icon(tk_win, set_icon=True):
+    import tkinter as tk
+
+    try:
+        tk_win.update_idletasks()
+        hwnd = _get_top_win32_hwnd(tk_win)
+        if hwnd:
+            dark_val = ctypes.c_int(1)
+            for attr_id in (20, 19):
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr_id, ctypes.byref(dark_val), ctypes.sizeof(dark_val)
+                )
+    except Exception:
+        pass
+
+    if not set_icon:
+        return True
+
+    cached_icon = getattr(sys, "_LL_RENDER_ICON_REF", None)
+    if cached_icon is not None:
+        try:
+            tk_win.iconphoto(False, cached_icon)
+            return True
+        except Exception:
+            pass
+
     curr_dir = os.path.dirname(os.path.abspath(__file__)).replace('\\', '/')
     plugin_root = os.path.abspath(os.path.join(curr_dir, "../..")).replace('\\', '/')
 
-    # 严格锁定候选列表：只认 icon.png，绝不读取 Icon128.png
     cand_icons = [
-        os.path.normpath(os.path.join(plugin_root, "Resources/icon.png")).replace('\\', '/'),  # 1. 优先：插件 Resources/icon.png
-        os.path.normpath(os.path.join(curr_dir, "icon.png")).replace('\\', '/'),               # 2. 备用：脚本同级目录/icon.png
-        os.path.normpath(os.path.join(curr_dir, "icons/icon.png")).replace('\\', '/'),         # 3. 备用：脚本同级 icons/icon.png
-        os.path.normpath(os.path.join(plugin_root, "Resources/icon.ico")).replace('\\', '/'),  # 4. 备用：ico 格式
+        os.path.normpath(os.path.join(plugin_root, "Resources/icon.png")).replace('\\', '/'),
+        os.path.normpath(os.path.join(curr_dir, "icon.png")).replace('\\', '/'),
+        os.path.normpath(os.path.join(curr_dir, "icons/icon.png")).replace('\\', '/'),
+        os.path.normpath(os.path.join(plugin_root, "Resources/icon.ico")).replace('\\', '/'),
     ]
 
     for icon_p in cand_icons:
@@ -2138,9 +2344,11 @@ def _enable_windows_dark_titlebar_and_pure_icon(tk_win):
                     tk_win.iconbitmap(icon_p)
                     return True
                 else:
-                    pure_img = tk.PhotoImage(master=tk_win, file=icon_p)
+                    master_r = getattr(sys, "_LL_SHARED_TK_ROOT", None) or tk_win
+                    pure_img = tk.PhotoImage(master=master_r, file=icon_p)
+                    _keep_tk_image_alive(pure_img)
                     sys._LL_RENDER_ICON_REF = pure_img
-                    tk_win.iconphoto(True, pure_img)
+                    tk_win.iconphoto(False, pure_img)
                     return True
             except Exception:
                 pass
@@ -2149,16 +2357,13 @@ def _enable_windows_dark_titlebar_and_pure_icon(tk_win):
 
 def _close_active_dropdown_popup():
     old_pop = getattr(sys, "_LL_ACTIVE_DROPDOWN_POPUP", None)
+    sys._LL_ACTIVE_DROPDOWN_POPUP = None
     if old_pop is not None:
-        try:
-            if old_pop.winfo_exists():
-                old_pop.destroy()
-        except Exception:
-            pass
-        sys._LL_ACTIVE_DROPDOWN_POPUP = None
+        _retire_tk_window_safely(old_pop)
 
 
 def _cleanup_existing_singleton_window():
+    """仅隐藏休眠渲染分层面板并注销 Tick，绝不调用 .destroy() 触发 tk86t 回调释放崩溃"""
     _close_active_dropdown_popup()
 
     old_tick = getattr(sys, "_LL_RENDER_TICK_HANDLE", None)
@@ -2170,22 +2375,17 @@ def _cleanup_existing_singleton_window():
         sys._LL_RENDER_TICK_HANDLE = None
 
     old_guide = getattr(sys, "_LL_RENDER_GUIDE_WIN", None)
+    sys._LL_RENDER_GUIDE_WIN = None
     if old_guide is not None:
-        try:
-            if old_guide.winfo_exists():
-                old_guide.destroy()
-        except Exception:
-            pass
-        sys._LL_RENDER_GUIDE_WIN = None
+        _retire_tk_window_safely(old_guide)
 
     old_win = getattr(sys, "_LL_RENDER_TK_WIN", None)
     if old_win is not None:
         try:
             if old_win.winfo_exists():
-                old_win.destroy()
+                old_win.withdraw()
         except Exception:
-            pass
-        sys._LL_RENDER_TK_WIN = None
+            sys._LL_RENDER_TK_WIN = None
 
 
 # =========================================================================
@@ -2243,10 +2443,15 @@ class _SlateDropdownMenu(object):
         C_SB_THUMB     = "#323C50"
         C_SB_THUMB_HOV = "#0A84FF"
 
-        pop = tk.Toplevel(self.root_win)
+        pop = tk.Toplevel(self.root_win, bg=C_POP_BG)
         pop._anchor_ref = self.anchor_widget
         sys._LL_ACTIVE_DROPDOWN_POPUP = pop
         pop.withdraw()
+        try:
+            pop.attributes("-alpha", 0.0)
+        except Exception:
+            pass
+        _set_win32_window_cloaked(pop, True)
         pop.overrideredirect(True)
         pop.attributes('-topmost', True)
         pop.configure(bg=C_POP_BG)
@@ -2436,7 +2641,7 @@ class _SlateDropdownMenu(object):
                     def _clk(e):
                         _close_active_dropdown_popup()
                         if callable(cb):
-                            cb()
+                            _defer_rl_tk_action(cb)
                         return "break"
 
                     for w in (rf, dl, tl):
@@ -2467,6 +2672,13 @@ class _SlateDropdownMenu(object):
 
         pop.geometry(f"{pop_w}x{pop_h}+{int(pos_x)}+{int(pos_y)}")
         pop.deiconify()
+        pop.update_idletasks()
+        pop.update()
+        _set_win32_window_cloaked(pop, False)
+        try:
+            pop.attributes("-alpha", 1.0)
+        except Exception:
+            pass
         pop.lift()
 
 
@@ -2537,7 +2749,7 @@ def _create_slate_dropdown_button(
         lbl_arr.config(bg=bg_norm, fg=arrow_col)
 
     def _on_click(e):
-        menu_obj.show_popup()
+        _defer_rl_tk_action(menu_obj.show_popup)
         return "break"
 
     widgets = [wrap, lbl_arr] + ([lbl_main] if lbl_main else [])
@@ -2553,13 +2765,9 @@ def _PopupToplevelMessage(parent_win, title_str, body_str):
     import tkinter as tk
 
     old_guide = getattr(sys, "_LL_RENDER_GUIDE_WIN", None)
+    sys._LL_RENDER_GUIDE_WIN = None
     if old_guide is not None:
-        try:
-            if old_guide.winfo_exists():
-                old_guide.destroy()
-        except Exception:
-            pass
-        sys._LL_RENDER_GUIDE_WIN = None
+        _retire_tk_window_safely(old_guide)
 
     C_BG_MAIN     = "#0E1015"
     C_CARD_BG     = "#161A22"
@@ -2569,7 +2777,13 @@ def _PopupToplevelMessage(parent_win, title_str, body_str):
     C_TEXT_MUTED  = "#64748B"
     C_ACCENT_BLUE = "#0A84FF"
 
-    top = tk.Toplevel(parent_win)
+    top = tk.Toplevel(parent_win, bg=C_BG_MAIN)
+    top.withdraw()
+    try:
+        top.attributes("-alpha", 0.0)
+    except Exception:
+        pass
+    _set_win32_window_cloaked(top, True)
     sys._LL_RENDER_GUIDE_WIN = top
     top.title(title_str)
     top.configure(bg=C_BG_MAIN)
@@ -2610,8 +2824,9 @@ def _PopupToplevelMessage(parent_win, title_str, body_str):
     ftr = tk.Frame(top, bg=C_BG_MAIN, padx=14, pady=4)
     ftr.pack(fill="x", pady=(0, 10))
 
+    top.protocol("WM_DELETE_WINDOW", lambda: _retire_tk_window_safely(top))
     btn_ok = tk.Button(
-        ftr, text="确认并关闭 (OK)", command=top.destroy,
+        ftr, text="确认并关闭 (OK)", command=lambda: _retire_tk_window_safely(top),
         bg=C_ACCENT_BLUE, fg="#FFFFFF", activebackground="#2592FF", activeforeground="#FFFFFF",
         font=("Microsoft YaHei UI", 9, "bold"), relief="flat", bd=0, highlightthickness=0, padx=28, pady=6, cursor="hand2"
     )
@@ -2620,12 +2835,21 @@ def _PopupToplevelMessage(parent_win, title_str, body_str):
     btn_ok.bind("<Leave>", lambda e: btn_ok.config(bg=C_ACCENT_BLUE))
 
     top.update_idletasks()
-    _enable_windows_dark_titlebar_and_pure_icon(top)
     w = max(620, top.winfo_reqwidth() + 24)
     h = top.winfo_reqheight() + 14
     sw = top.winfo_screenwidth()
     sh = top.winfo_screenheight()
     top.geometry(f"{w}x{h}+{int((sw - w) / 2)}+{int((sh - h) / 2)}")
+
+    top.deiconify()
+    _enable_windows_dark_titlebar_and_pure_icon(top, set_icon=True)
+    top.update_idletasks()
+    top.update()
+    _set_win32_window_cloaked(top, False)
+    try:
+        top.attributes("-alpha", 1.0)
+    except Exception:
+        pass
     top.lift()
     top.focus_force()
 
@@ -2650,7 +2874,13 @@ def _ask_requeue_version_strategy_popup(parent_win):
     C_ACCENT_GREEN = "#10B981"
     C_ACCENT_AMBER = "#F59E0B"
 
-    dlg = tk.Toplevel(parent_win)
+    dlg = tk.Toplevel(parent_win, bg=C_BG_MAIN)
+    dlg.withdraw()
+    try:
+        dlg.attributes("-alpha", 0.0)
+    except Exception:
+        pass
+    _set_win32_window_cloaked(dlg, True)
     dlg.title("选择重新入列的输出版本策略")
     dlg.configure(bg=C_BG_MAIN)
     dlg.attributes('-topmost', True)
@@ -2704,7 +2934,7 @@ def _ask_requeue_version_strategy_popup(parent_win):
 
     def _choose(val):
         result_ref[0] = val
-        dlg.destroy()
+        _retire_tk_window_safely(dlg)
 
     btn_inc = tk.Button(
         btn_row, text="● 自动递增新版本 (有图则新建 v002/v003)", command=lambda: _choose(True),
@@ -2734,18 +2964,31 @@ def _ask_requeue_version_strategy_popup(parent_win):
     btn_cancel.bind("<Leave>", lambda e: btn_cancel.config(bg="#222733", fg=C_TEXT_SUB))
 
     dlg.update_idletasks()
-    _enable_windows_dark_titlebar_and_pure_icon(dlg)
     w = max(610, dlg.winfo_reqwidth() + 24)
     h = dlg.winfo_reqheight() + 14
     sw = dlg.winfo_screenwidth()
     sh = dlg.winfo_screenheight()
     dlg.geometry(f"{w}x{h}+{int((sw - w) / 2)}+{int((sh - h) / 2)}")
+
+    dlg.deiconify()
+    _enable_windows_dark_titlebar_and_pure_icon(dlg, set_icon=True)
+    dlg.update_idletasks()
+    dlg.update()
+    _set_win32_window_cloaked(dlg, False)
+    try:
+        dlg.attributes("-alpha", 1.0)
+    except Exception:
+        pass
     dlg.lift()
     dlg.focus_force()
     dlg.grab_set()
-    parent_win.wait_window(dlg)
+    dlg.protocol("WM_DELETE_WINDOW", lambda: _choose(None))
+    while dlg.winfo_exists() and dlg.state() != "withdrawn" and result_ref[0] is None:
+        parent_win.update_idletasks()
+        parent_win.update()
+        import time as _t
+        _t.sleep(0.015)
     return result_ref[0]
-
 
 def _create_social_icon_pill(parent, platform_type, label_text, on_click_cmd, bg_norm="#171B22", bg_hover="#232936"):
     import tkinter as tk
@@ -2815,6 +3058,11 @@ def show_render_layer_dialog():
     import tkinter as tk
     from tkinter import filedialog
 
+    if getattr(sys, "_LL_TK_PUMPING_LOCK", False):
+        _defer_rl_tk_action(show_render_layer_dialog)
+        return
+
+    sys._LL_OPENING_RENDER_PANEL = True
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
@@ -2825,12 +3073,26 @@ def show_render_layer_dialog():
     if existing_win is not None and existing_ver == TOOL_VERSION_TAG:
         try:
             if existing_win.winfo_exists():
-                existing_win.deiconify()
+                if getattr(sys, "_LL_RENDER_TICK_HANDLE", None) is None:
+                    saved_tick_fn = getattr(existing_win, "_ll_slate_tick_fn", None)
+                    if callable(saved_tick_fn):
+                        sys._LL_RENDER_TICK_HANDLE = unreal.register_slate_post_tick_callback(saved_tick_fn)
+                saved_poll_fn = getattr(existing_win, "_ll_poll_seq_fn", None)
+                if callable(saved_poll_fn):
+                    try:
+                        saved_poll_fn()
+                    except Exception:
+                        pass
+                if existing_win.state() != "normal":
+                    _set_win32_rl_alpha_fast(existing_win, 0)
+                    existing_win.deiconify()
+                    _restore_rl_tk_window_smoothly(existing_win)
                 existing_win.lift()
                 existing_win.focus_force()
+                sys._LL_OPENING_RENDER_PANEL = False
                 return
         except Exception:
-            pass
+            sys._LL_RENDER_TK_WIN = None
     _cleanup_existing_singleton_window()
 
     pipe = UERenderLayerPipeline()
@@ -2877,7 +3139,16 @@ def show_render_layer_dialog():
     FONT_UI         = "Microsoft YaHei UI"
     FONT_MONO       = "Consolas"
 
-    win = tk.Tk()
+    # 挂载在全局共享主根下的 Toplevel + Alpha 0.0 离屏预绘（与 AI 测距面板 100% 共存且零白块）
+    master_root = _acquire_render_shared_tk_root()
+    win = tk.Toplevel(master_root, bg=C_BG_MAIN)
+    win.withdraw()
+    try:
+        win.attributes("-alpha", 0.0)
+    except Exception:
+        pass
+    _set_win32_window_cloaked(win, True)
+
     sys._LL_RENDER_TK_WIN = win
     sys._LL_RENDER_WIN_VER = TOOL_VERSION_TAG
     win.title(f"UE5 Render Layer & MRQ Pipeline Center  —  v{TOOL_VERSION_TAG} Studio Pro  |  By {AUTHOR_NAME}")
@@ -2912,8 +3183,9 @@ def show_render_layer_dialog():
         except Exception:
             pass
 
-    win.bind_all("<Button-1>", _clear_entry_focus_on_click, add="+")
-    win.bind_all("<Escape>", lambda e: _close_active_dropdown_popup(), add="+")
+    # 仅绑定在当前窗口 win 作用域，绝不用 bind_all 污染同进程中的 AI 测距面板
+    win.bind("<Button-1>", _clear_entry_focus_on_click, add="+")
+    win.bind("<Escape>", lambda e: _close_active_dropdown_popup(), add="+")
 
     def _on_close_win():
         _cleanup_existing_singleton_window()
@@ -2963,7 +3235,7 @@ def show_render_layer_dialog():
     linked_ue_dir_var = tk.StringVar(master=win, value="")
     seq_filter_var = tk.StringVar(master=win, value="")
 
-    _last_synced_seq_pkg = [master_seq.get_path_name().split('.')[0] if master_seq else ""]
+    _last_synced_seq_pkg = [master_seq.get_path_name().split('.')[0] if pipe._is_uobject_valid(master_seq) else ""]
     _last_synced_range = [(start_f, end_f_inc)]
 
     # =========================================================================
@@ -3048,7 +3320,7 @@ def show_render_layer_dialog():
     ent_link_dir_ref = [None]
 
     def _sync_shot_linked_output_path(seq_obj, prompt_if_missing=False):
-        if not seq_obj:
+        if not pipe._is_uobject_valid(seq_obj):
             linked_ue_dir_var.set("")
             if lbl_link_badge_ref[0]:
                 lbl_link_badge_ref[0].config(text="● 待选镜头", fg=C_TEXT_MUTED)
@@ -3083,7 +3355,7 @@ def show_render_layer_dialog():
                         ent_link_dir_ref[0].config(fg=C_TEXT_MAIN)
 
     def _update_seq_badges(seq_obj, sf, ef_inc, prompt_missing_path=False):
-        if seq_obj and sf is not None and ef_inc is not None:
+        if pipe._is_uobject_valid(seq_obj) and sf is not None and ef_inc is not None:
             total_len = ef_inc - sf + 1
             seq_badge_wrap.config(bg="#0B211B", highlightbackground="#10B981")
             lbl_seq_badge.config(text=f"● {seq_obj.get_name()}", fg="#34D399", bg="#0B211B")
@@ -3098,7 +3370,7 @@ def show_render_layer_dialog():
         nonlocal master_seq, start_f, end_f_inc
         if seq_pkg_path and pipe.asset_sub.does_asset_exist(seq_pkg_path):
             master_seq = pipe.asset_sub.load_asset(seq_pkg_path)
-            if master_seq:
+            if pipe._is_uobject_valid(master_seq):
                 try:
                     unreal.LevelSequenceEditorBlueprintLibrary.open_level_sequence(master_seq)
                 except Exception:
@@ -3114,16 +3386,16 @@ def show_render_layer_dialog():
     def _refresh_master_seq(allow_cb=True):
         nonlocal master_seq, start_f, end_f_inc
         master_seq = pipe.get_active_master_sequence(allow_content_browser_selection=allow_cb)
-        if master_seq:
+        if pipe._is_uobject_valid(master_seq):
             try:
                 unreal.LevelSequenceEditorBlueprintLibrary.open_level_sequence(master_seq)
             except Exception:
                 pass
         start_f, end_f_inc, _ = pipe.get_exact_timeline_range(master_seq)
-        _last_synced_seq_pkg[0] = master_seq.get_path_name().split('.')[0] if master_seq else ""
+        _last_synced_seq_pkg[0] = master_seq.get_path_name().split('.')[0] if pipe._is_uobject_valid(master_seq) else ""
         _last_synced_range[0] = (start_f, end_f_inc)
         _update_seq_badges(master_seq, start_f, end_f_inc, prompt_missing_path=True)
-        if getattr(sys, "_LL_CAM_ACTOR_PILOT_ACTIVE", False) and master_seq:
+        if getattr(sys, "_LL_CAM_ACTOR_PILOT_ACTIVE", False) and pipe._is_uobject_valid(master_seq):
             _pilot_shot_camera_actor_directly(master_seq)
         _refresh_transport_ui()
 
@@ -3265,7 +3537,6 @@ def show_render_layer_dialog():
 
     # =========================================================================
     # 【视觉焦点 2】零抖动定宽 Sequencer 播控台 + 锁定摄影机本体 (PILOT CAMERA ACTOR)
-    # 不锁 Camera Cuts，直接 Pilot 当前镜头 CineCameraActor 本体并选中，方便在另一窗口自由调整相机位置！
     # =========================================================================
     transport_row = tk.Frame(
         header_body, bg=C_SUBBAR_BG,
@@ -3281,10 +3552,12 @@ def show_render_layer_dialog():
     def _ensure_sequencer_ready():
         cur_s = None
         try:
-            cur_s = unreal.LevelSequenceEditorBlueprintLibrary.get_current_level_sequence()
+            cand = unreal.LevelSequenceEditorBlueprintLibrary.get_current_level_sequence()
+            if pipe._is_uobject_valid(cand):
+                cur_s = cand
         except Exception:
             pass
-        if not cur_s and master_seq:
+        if not cur_s and pipe._is_uobject_valid(master_seq):
             try:
                 unreal.LevelSequenceEditorBlueprintLibrary.open_level_sequence(master_seq)
                 cur_s = master_seq
@@ -3309,25 +3582,19 @@ def show_render_layer_dialog():
             return False
 
     def _find_shot_camera_actor(seq_obj=None):
-        """
-        精准查找当前镜头对应的场景 CineCameraActor / CameraActor 本体：
-        1. 优先匹配包含 cam{shot} 的 CineCameraActor；
-        2. 其次匹配包含镜头号 {shot} 的 CineCameraActor / CameraActor；
-        3. 兜底匹配当前选中的相机或场景内唯一相机。
-        """
         target_seq = seq_obj or master_seq or _ensure_sequencer_ready()
         shot_str = ""
         seq_name_low = ""
-        if target_seq:
+        if pipe._is_uobject_valid(target_seq):
             _, shot_num = pipe.parse_ep_and_shot_from_seq(target_seq)
             shot_str = str(shot_num).lower()
             seq_name_low = target_seq.get_name().lower()
 
         all_cams = []
         try:
-            for act in pipe.actor_sub.get_all_level_actors():
-                if isinstance(act, (unreal.CineCameraActor, unreal.CameraActor)):
-                    all_cams.append(act)
+            world = unreal.EditorLevelLibrary.get_editor_world()
+            if pipe._is_uobject_valid(world):
+                all_cams = list(unreal.GameplayStatics.get_all_actors_of_class(world, unreal.CameraActor) or [])
         except Exception:
             pass
 
@@ -3335,26 +3602,22 @@ def show_render_layer_dialog():
             return None
 
         if shot_str:
-            # 1. 优先找标签含 cam{shot} 的 CineCameraActor
             for act in all_cams:
                 lbl = act.get_actor_label().lower()
                 if f"cam{shot_str}" in lbl and isinstance(act, unreal.CineCameraActor):
                     return act
-            # 2. 找标签含镜头号 {shot} 的 CineCameraActor
             for act in all_cams:
                 lbl = act.get_actor_label().lower()
                 if shot_str in lbl and isinstance(act, unreal.CineCameraActor):
                     return act
-            # 3. 找标签含镜头号 {shot} 的任意 CameraActor
             for act in all_cams:
                 lbl = act.get_actor_label().lower()
                 if shot_str in lbl or (seq_name_low and seq_name_low in lbl):
                     return act
 
-        # 4. 若当前已在大纲选中了某台摄影机，直接使用
         try:
-            for sel_a in pipe.actor_sub.get_selected_level_actors():
-                if isinstance(sel_a, (unreal.CineCameraActor, unreal.CameraActor)):
+            for sel_a in (pipe.actor_sub.get_selected_level_actors() or []):
+                if pipe._is_uobject_valid(sel_a) and isinstance(sel_a, (unreal.CineCameraActor, unreal.CameraActor)):
                     return sel_a
         except Exception:
             pass
@@ -3362,22 +3625,16 @@ def show_render_layer_dialog():
         return all_cams[0]
 
     def _pilot_shot_camera_actor_directly(seq_obj=None):
-        """
-        不锁定 Camera Cuts 轨道，而是直接将视口 Pilot 锁定到当前镜头的摄影机 Actor 本体，
-        并在大纲/细节面板中自动选中该摄影机，方便用户在另一个窗口随时调整摄影机位置与参数！
-        """
         cam_act = _find_shot_camera_actor(seq_obj)
-        if not cam_act:
+        if not pipe._is_uobject_valid(cam_act):
             return None
 
-        # 1. 强制关闭 Sequencer 的 Camera Cuts 视口锁定，防止 Camera Cuts 抢占或锁死相机变换
         try:
             if hasattr(unreal.LevelSequenceEditorBlueprintLibrary, "set_lock_camera_cut_to_viewport"):
                 unreal.LevelSequenceEditorBlueprintLibrary.set_lock_camera_cut_to_viewport(False)
         except Exception:
             pass
 
-        # 2. 先解除旧的 Pilot 状态，再直接 Pilot 当前镜头的 CineCameraActor 本体
         lvl_ed_sub = None
         try:
             if hasattr(unreal, "LevelEditorSubsystem"):
@@ -3401,7 +3658,6 @@ def show_render_layer_dialog():
         except Exception as e:
             print(f"[RenderLayer] Pilot 锁定摄影机本体提示: {e}")
 
-        # 3. 自动在编辑器中选中该摄影机本体，方便用户在另一个窗口直接调整位移/旋转/焦距
         try:
             pipe.actor_sub.set_selected_level_actors([cam_act])
         except Exception:
@@ -3412,7 +3668,6 @@ def show_render_layer_dialog():
         return cam_act
 
     def _eject_piloted_camera_actor():
-        """退出摄影机本体视口锁定 (Eject Pilot)"""
         lvl_ed_sub = None
         try:
             if hasattr(unreal, "LevelEditorSubsystem"):
@@ -3435,7 +3690,6 @@ def show_render_layer_dialog():
         return bool(getattr(sys, "_LL_CAM_ACTOR_PILOT_ACTIVE", False))
 
     def _on_toggle_lock_camera_viewport():
-        """点击切换：直接锁定（Pilot）摄影机本体 / 退出锁定"""
         _ensure_sequencer_ready()
         if _is_camera_actor_piloted():
             _eject_piloted_camera_actor()
@@ -3591,7 +3845,6 @@ def show_render_layer_dialog():
     _create_fixed_transport_pill(left_deck, 70, "first", "最前一帧", _on_jump_first_frame, icon_col=C_ACCENT_CYAN, fg_norm=C_TEXT_MAIN)
     _create_fixed_transport_pill(left_deck, 54, "prev", "-1帧", _on_step_prev_frame, icon_col=C_TEXT_SUB, fg_norm=C_TEXT_SUB)
 
-    # 播放/暂停核心主控胶囊 (定宽 98x24px)
     play_box = tk.Frame(
         left_deck, width=98, height=24, bg="#0D9468",
         highlightbackground=C_ACCENT_GREEN, highlightcolor=C_ACCENT_GREEN, highlightthickness=1,
@@ -3615,9 +3868,14 @@ def show_render_layer_dialog():
 
     play_hover_state = [False]
 
+    _last_play_vis_sig = [None]
+
     def _apply_play_box_colors():
         playing = _is_sequencer_playing()
         is_hov = play_hover_state[0]
+        if _last_play_vis_sig[0] == (playing, is_hov):
+            return
+        _last_play_vis_sig[0] = (playing, is_hov)
         if playing:
             bg_c = "#F59E0B" if is_hov else "#D97706"
             bd_c = "#FBBF24" if is_hov else C_ACCENT_AMBER
@@ -3655,7 +3913,6 @@ def show_render_layer_dialog():
     _create_fixed_transport_pill(left_deck, 54, "next", "+1帧", _on_step_next_frame, icon_col=C_TEXT_SUB, fg_norm=C_TEXT_SUB)
     _create_fixed_transport_pill(left_deck, 70, "last", "最后一帧", _on_jump_last_frame, icon_col=C_ACCENT_CYAN, fg_norm=C_TEXT_MAIN)
 
-    # 分隔线 + 摄影机本体 Pilot 锁定按钮 (定宽 102x24px, 0.0px 抖动)
     tk.Frame(left_deck, bg=C_CARD_BORDER, width=1).pack(side="left", fill="y", padx=6, pady=3)
 
     cam_lock_box = tk.Frame(
@@ -3680,9 +3937,14 @@ def show_render_layer_dialog():
 
     cam_hover_state = [False]
 
+    _last_cam_vis_sig = [None]
+
     def _apply_cam_lock_visuals():
         locked = _is_camera_actor_piloted()
         is_hov = cam_hover_state[0]
+        if _last_cam_vis_sig[0] == (locked, is_hov):
+            return
+        _last_cam_vis_sig[0] = (locked, is_hov)
         if locked:
             bg_c = "#1D4ED8" if is_hov else "#0A84FF"
             bd_c = "#7DD3FC" if is_hov else "#38BDF8"
@@ -3725,7 +3987,6 @@ def show_render_layer_dialog():
 
     tk.Frame(transport_inner, bg=C_CARD_BORDER, width=1).pack(side="left", fill="y", padx=8, pady=7)
 
-    # --- [右区] 定宽帧数码表 + 定宽状态胶囊 ---
     right_deck = tk.Frame(transport_inner, bg=C_SUBBAR_BG)
     right_deck.pack(side="right", fill="y", pady=5)
 
@@ -3755,7 +4016,6 @@ def show_render_layer_dialog():
     )
     lbl_play_state_tag.place(relx=0.5, rely=0.5, anchor="center")
 
-    # --- [中区] 自适应时间线刻度滑轨 ---
     scrub_wrap = tk.Frame(transport_inner, bg=C_SUBBAR_BG)
     scrub_wrap.pack(side="left", fill="both", expand=True, pady=6)
 
@@ -3776,6 +4036,8 @@ def show_render_layer_dialog():
 
     scrub_cv.bind("<Button-1>", lambda e: _scrub_to_mouse_x(e.x))
     scrub_cv.bind("<B1-Motion>", lambda e: _scrub_to_mouse_x(e.x))
+
+    _last_scrub_sig = [None]
 
     def _refresh_transport_ui():
         playing = _is_sequencer_playing()
@@ -3798,9 +4060,18 @@ def show_render_layer_dialog():
                 fg=C_ACCENT_AMBER if playing else C_ACCENT_CYAN
             )
 
+            raw_w = scrub_cv.winfo_width()
+            raw_h = scrub_cv.winfo_height()
+            if raw_w < 30:
+                return
+            w = max(30, raw_w)
+            h = max(16, raw_h)
+            cur_sig = (clamped_f, int(start_f), int(end_f_inc), playing, w, h)
+            if cur_sig == _last_scrub_sig[0]:
+                return
+            _last_scrub_sig[0] = cur_sig
+
             scrub_cv.delete("all")
-            w = max(30, scrub_cv.winfo_width())
-            h = max(16, scrub_cv.winfo_height())
             pad_x = 6
             track_w = max(10, w - pad_x * 2)
             span = max(1, int(end_f_inc) - int(start_f))
@@ -3828,8 +4099,10 @@ def show_render_layer_dialog():
                 fill=bar_col, outline="#FFFFFF"
             )
         else:
-            lbl_cur_frame_readout.config(text="F: ---- / ----", fg=C_TEXT_MUTED)
-            scrub_cv.delete("all")
+            if _last_scrub_sig[0] != "empty":
+                _last_scrub_sig[0] = "empty"
+                lbl_cur_frame_readout.config(text="F: ---- / ----", fg=C_TEXT_MUTED)
+                scrub_cv.delete("all")
 
     scrub_cv.bind("<Configure>", lambda e: _refresh_transport_ui())
 
@@ -3844,7 +4117,6 @@ def show_render_layer_dialog():
     row1_container.columnconfigure(1, weight=45, uniform="row1_bento")
     row1_container.rowconfigure(0, weight=1)
 
-    # --- 01 分层渲染模式卡片 (锁死尺寸) ---
     card_mode = tk.Frame(
         row1_container, bg=C_CARD_BG,
         highlightbackground=C_CARD_BORDER, highlightcolor=C_CARD_BORDER, highlightthickness=1
@@ -3979,7 +4251,6 @@ def show_render_layer_dialog():
     _sync_mode_focus_visuals()
     _sync_emiss_focus_visuals()
 
-    # --- 02 输出版本策略与路径联动卡片 (锁死尺寸) ---
     card_ver = tk.Frame(
         row1_container, bg=C_CARD_BG,
         highlightbackground=C_CARD_BORDER, highlightcolor=C_CARD_BORDER, highlightthickness=1
@@ -4090,7 +4361,7 @@ def show_render_layer_dialog():
     lbl_link_badge_ref[0] = lbl_link_badge
 
     def _on_browse_ue_output_dir():
-        ep, shot = pipe.parse_ep_and_shot_from_seq(master_seq) if master_seq else ("EP01", "1001")
+        ep, shot = pipe.parse_ep_and_shot_from_seq(master_seq) if pipe._is_uobject_valid(master_seq) else ("EP01", "1001")
         chosen = filedialog.askdirectory(
             parent=win,
             title=f"请指定 Shot {shot} 的 ue 输出根目录 (如 X:/.../ep28/{shot}/ue)"
@@ -4533,7 +4804,7 @@ def show_render_layer_dialog():
         return res
 
     def _on_split_and_queue():
-        if getattr(sys, "_LL_IS_EXECUTING_ACTION", False):
+        if getattr(sys, "_LL_IS_EXECUTING_ACTION", False) or getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False):
             return
         sys._LL_IS_EXECUTING_ACTION = True
         try:
@@ -4542,7 +4813,7 @@ def show_render_layer_dialog():
             use_emiss = bool(emiss_var.get())
             use_inc = bool(inc_ver_var.get())
             sub_map = _collect_sublevel_map()
-            cur_seq_path = master_seq.get_path_name().split('.')[0] if master_seq else ""
+            cur_seq_path = master_seq.get_path_name().split('.')[0] if pipe._is_uobject_valid(master_seq) else ""
             custom_out = linked_ue_dir_var.get().strip()
             ok, msg = pipe.execute_layer_split_and_queue(
                 render_mode=sel_mode,
@@ -4560,7 +4831,7 @@ def show_render_layer_dialog():
             sys._LL_IS_EXECUTING_ACTION = False
 
     def _on_requeue_only():
-        if getattr(sys, "_LL_IS_EXECUTING_ACTION", False):
+        if getattr(sys, "_LL_IS_EXECUTING_ACTION", False) or getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False):
             return
         chosen_ver_inc = _ask_requeue_version_strategy_popup(win)
         if chosen_ver_inc is None:
@@ -4570,7 +4841,7 @@ def show_render_layer_dialog():
         sys._LL_IS_EXECUTING_ACTION = True
         try:
             ui_presets = _collect_ui_preset_paths()
-            cur_seq_path = master_seq.get_path_name().split('.')[0] if master_seq else ""
+            cur_seq_path = master_seq.get_path_name().split('.')[0] if pipe._is_uobject_valid(master_seq) else ""
             custom_out = linked_ue_dir_var.get().strip()
             ok, msg = pipe.requeue_existing_sequences(
                 master_seq_path=cur_seq_path,
@@ -4625,19 +4896,19 @@ def show_render_layer_dialog():
     btn_main_build = _build_command_pod(
         btn_bar, "STEP 01  //  BUILD & ENQUEUE",
         "1. 生成分层序列并加入 MRQ 队列",
-        _on_split_and_queue, "#34D399", "#0D9468", "#10B981", (0, 5)
+        lambda: _defer_rl_tk_action(_on_split_and_queue), "#34D399", "#0D9468", "#10B981", (0, 5)
     )
 
     btn_requeue = _build_command_pod(
         btn_bar, "STEP 02  //  RE-QUEUE EXISTING",
         "2. 仅将已有分层重新加入 MRQ",
-        _on_requeue_only, "#38BDF8", "#0066CC", "#0A84FF", 5
+        lambda: _defer_rl_tk_action(_on_requeue_only), "#38BDF8", "#0066CC", "#0A84FF", 5
     )
 
     btn_render_local = _build_command_pod(
         btn_bar, "STEP 03  //  LOCAL PIE EXECUTOR",
         "3. 直接启动本地渲染 (Render Local)",
-        _on_render_now, "#FBBF24", "#D97706", "#F59E0B", (5, 0)
+        lambda: _defer_rl_tk_action(_on_render_now), "#FBBF24", "#D97706", "#F59E0B", (5, 0)
     )
 
     # =========================================================================
@@ -4703,8 +4974,11 @@ def show_render_layer_dialog():
     em_pill.pack(side="right", padx=6)
     email_lbl_ref[0] = em_lbl
 
+    # =========================================================================
+    # 离屏预渲染完成 -> Alpha 0.0 下映射窗口并完成首帧绘制 -> 解除 Cloak 并恢复 Alpha 1.0 瞬间显形 (0 白块)
+    # =========================================================================
     win.update_idletasks()
-    _enable_windows_dark_titlebar_and_pure_icon(win)
+    _enable_windows_dark_titlebar_and_pure_icon(win, set_icon=True)
 
     req_w = max(1140, win.winfo_reqwidth() + 24)
     req_h = win.winfo_reqheight() + 14
@@ -4715,8 +4989,21 @@ def show_render_layer_dialog():
     win.geometry(f"{req_w}x{req_h}+{pos_x}+{pos_y}")
     win.minsize(req_w, req_h)
 
-    if master_seq and not linked_ue_dir_var.get().strip():
-        win.after(200, lambda: _sync_shot_linked_output_path(master_seq, prompt_if_missing=True))
+    win.deiconify()
+    try:
+        win.attributes("-alpha", 1.0)
+    except Exception:
+        pass
+    _enable_windows_dark_titlebar_and_pure_icon(win, set_icon=False)
+    _disable_dwm_rl_window_transitions(win)
+    win.update_idletasks()
+    win.update()
+    _set_win32_window_cloaked(win, False)
+    win.lift()
+    sys._LL_OPENING_RENDER_PANEL = False
+
+    if pipe._is_uobject_valid(master_seq) and not linked_ue_dir_var.get().strip():
+        _defer_rl_tk_action(lambda: _sync_shot_linked_output_path(master_seq, prompt_if_missing=False))
 
     sys._LL_TK_PUMPING_LOCK = False
     sys._LL_IS_EXECUTING_ACTION = False
@@ -4724,11 +5011,13 @@ def show_render_layer_dialog():
 
     def _auto_poll_sequencer_state():
         nonlocal master_seq, start_f, end_f_inc
+        if getattr(sys, "_LL_IS_EXECUTING_ACTION", False) or getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False):
+            return
         try:
             cur_open = unreal.LevelSequenceEditorBlueprintLibrary.get_current_level_sequence()
-            if cur_open:
+            if pipe._is_uobject_valid(cur_open):
                 resolved_master = pipe.get_active_master_sequence(allow_content_browser_selection=False)
-                if resolved_master:
+                if pipe._is_uobject_valid(resolved_master):
                     new_pkg = resolved_master.get_path_name().split('.')[0]
                     sf, ef_inc, _ = pipe.get_exact_timeline_range(resolved_master)
                     if new_pkg != _last_synced_seq_pkg[0] or (sf, ef_inc) != _last_synced_range[0]:
@@ -4743,8 +5032,17 @@ def show_render_layer_dialog():
         except Exception:
             pass
 
+    _keep_tk_vars_alive(
+        mode_var, emiss_var, inc_ver_var, prefix_var, light_dir_var,
+        topmost_var, linked_ue_dir_var, seq_filter_var,
+        lvl_StringVars, preset_vars
+    )
+
     def _slate_tick_pump(delta_time):
-        if getattr(sys, "_LL_TK_PUMPING_LOCK", False) or getattr(sys, "_LL_IS_EXECUTING_ACTION", False):
+        import gc
+        if (getattr(sys, "_LL_TK_PUMPING_LOCK", False)
+                or getattr(sys, "_LL_IS_EXECUTING_ACTION", False)
+                or getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False)):
             return
         cur_win = getattr(sys, "_LL_RENDER_TK_WIN", None)
         cur_tick = getattr(sys, "_LL_RENDER_TICK_HANDLE", None)
@@ -4756,23 +5054,48 @@ def show_render_layer_dialog():
                     pass
                 sys._LL_RENDER_TICK_HANDLE = None
             return
+
+        # 关键：在设置 _LL_TK_PUMPING_LOCK = True 之前执行延迟队列动作
+        _flush_deferred_rl_tk_actions()
+
+        if (getattr(sys, "_LL_IS_EXECUTING_ACTION", False)
+                or getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False)):
+            return
+
         sys._LL_TK_PUMPING_LOCK = True
+        gc_was_enabled = gc.isenabled()
+        if gc_was_enabled:
+            gc.disable()
         try:
             if cur_win.winfo_exists():
-                now_t = time.time()
-                poll_interval = 0.05 if _is_sequencer_playing() else 0.25
-                if now_t - _last_poll_ts[0] >= poll_interval:
-                    _last_poll_ts[0] = now_t
-                    _auto_poll_sequencer_state()
-                cur_win.update_idletasks()
-                cur_win.update()
+                w_state = cur_win.state()
+                if w_state != "normal":
+                    if not getattr(cur_win, "_ll_was_minimized", False):
+                        cur_win._ll_was_minimized = True
+                        _set_win32_rl_alpha_fast(cur_win, 0)
+                        cur_win.update_idletasks()
+                else:
+                    if getattr(cur_win, "_ll_was_minimized", False):
+                        _restore_rl_tk_window_smoothly(cur_win)
+                    now_t = time.time()
+                    poll_interval = 0.05 if _is_sequencer_playing() else 0.25
+                    if now_t - _last_poll_ts[0] >= poll_interval:
+                        _last_poll_ts[0] = now_t
+                        _auto_poll_sequencer_state()
+                    cur_win.update_idletasks()
+                    cur_win.update()
             else:
                 sys._LL_RENDER_TK_WIN = None
         except Exception:
             sys._LL_RENDER_TK_WIN = None
         finally:
+            if gc_was_enabled:
+                gc.enable()
             sys._LL_TK_PUMPING_LOCK = False
 
+    win._ll_slate_tick_fn = _slate_tick_pump
+    win._ll_refresh_seq_fn = _refresh_master_seq
+    win._ll_poll_seq_fn = _auto_poll_sequencer_state
     sys._LL_RENDER_TICK_HANDLE = unreal.register_slate_post_tick_callback(_slate_tick_pump)
 
 
