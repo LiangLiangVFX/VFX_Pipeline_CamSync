@@ -200,6 +200,9 @@ def begin_render_session(groups=None, detected_dirs=None):
         state.mrq_was_rendering = True
         state.mrq_popped_dirs = set()
         state.mrq_pending_pop_dirs = []
+        state.mrq_failed_dirs = set()
+        state.mrq_succeeded_dirs = set()
+        state.mrq_executor_success = None
         state.mrq_shot_groups_snapshot = list(groups)
         state.mrq_remaining_jobs_by_dir = {d: list(j_list) for d, j_list in groups}
         state.mrq_render_start_mtime = {}
@@ -249,12 +252,57 @@ def record_individual_job_finished(job_obj, success=True, tag="RenderLayer"):
                 rem_list.remove(j_name)
             elif rem_list:
                 rem_list.pop(0)
-            should_pop = (len(rem_list) == 0)
+
+        if not success:
+            state.mrq_failed_dirs.add(j_dir)
+            log_warn(tag, f"任务未完成或已取消，跳过自动弹出目录: {j_name or j_dir} ({j_dir})")
+            return
+
+        state.mrq_succeeded_dirs.add(j_dir)
+        if rem_list is not None:
+            should_pop = (len(rem_list) == 0) and (j_dir not in state.mrq_failed_dirs)
         else:
-            should_pop = True
+            should_pop = j_dir not in state.mrq_failed_dirs
 
     if should_pop:
         pop_dir_once(j_dir, tag=tag)
+
+
+def _dir_has_newer_rendered_images(dir_path, baseline_mtime=0.0):
+    """在后台线程检查目录在本次渲染期间是否确实生成过新图像"""
+    if not dir_path or not os.path.isdir(dir_path):
+        return False
+    base_t = float(baseline_mtime or 0.0)
+    try:
+        with os.scandir(dir_path) as it:
+            for entry in it:
+                if entry.name.lower().endswith(RENDER_IMG_EXTENSIONS) and entry.is_file():
+                    if entry.stat().st_mtime > base_t + 0.15:
+                        return True
+    except Exception:
+        return False
+    return False
+
+
+def _verify_and_enqueue_completed_dirs_bg(target_dirs, baseline_snapshot, failed_snapshot):
+    """无 Executor 回调时在后台过滤出本次确实产出新图的目录，防止 Cancel 误弹未渲镜头"""
+    completed = []
+    for td in target_dirs:
+        if not td or td in failed_snapshot:
+            continue
+        if _dir_has_newer_rendered_images(td, baseline_snapshot.get(td, 0.0)):
+            completed.append(td)
+    if completed:
+        state = get_runtime_state()
+        with state.mrq_lock:
+            for d in completed:
+                if d not in state.mrq_pending_pop_dirs and d not in state.mrq_popped_dirs:
+                    state.mrq_pending_pop_dirs.append(d)
+
+
+def record_executor_finished(success=True, tag="RenderLayer"):
+    """记录执行器最终状态（区分完整完成与用户中止/错误失败）并结束会话"""
+    finish_render_session(tag=tag, executor_success=bool(success))
 
 
 def register_session_finished_callback(cb_key, fn):
@@ -264,20 +312,52 @@ def register_session_finished_callback(cb_key, fn):
         state.mrq_session_finished_callbacks[cb_key] = fn
 
 
-def finish_render_session(tag="RenderLayer"):
-    """全部渲染结束兜底弹出所有未弹出的目录，并触发渲染完成回调"""
+def finish_render_session(tag="RenderLayer", executor_success=None):
+    """全部渲染结束兜底处理：避免用户中止或失败时误弹后续未渲染目录"""
     state = get_runtime_state()
     target_dirs = extract_all_output_dirs_from_active_queue()
     with state.mrq_lock:
+        if executor_success is not None:
+            if state.mrq_executor_success is not False:
+                state.mrq_executor_success = bool(executor_success)
+        exec_ok = state.mrq_executor_success
+        failed_dirs = set(state.mrq_failed_dirs)
+        succeeded_dirs = set(state.mrq_succeeded_dirs)
+        baseline_snap = dict(state.mrq_render_start_mtime)
+        baseline_ready = bool(state.mrq_baseline_ready)
+
         state.mrq_was_rendering = False
         state.mrq_scan_in_flight = False
         if not target_dirs:
             target_dirs = list(state.mrq_last_render_out_dirs)
         state.sync_to_sys()
 
-    for td in target_dirs:
-        if td:
-            pop_dir_once(td, tag=tag)
+    if exec_ok is False:
+        # 渲染被取消或出错中止：仅对确认完整成功的镜头弹出一次，跳过未渲染及失败目录
+        for sd in sorted(succeeded_dirs):
+            if sd and sd not in failed_dirs:
+                pop_dir_once(sd, tag=tag)
+        log_warn(tag, "MRQ 渲染已中止或存在失败任务，已跳过自动弹出未完成目录。")
+    elif exec_ok is True or unreal is None:
+        for td in target_dirs:
+            if td and td not in failed_dirs:
+                pop_dir_once(td, tag=tag)
+    else:
+        # UE 原生 UI 触发且无 Executor 回调时：先弹出已确认成功目录，其余交给后台校验新图产出
+        pending_check = []
+        for td in target_dirs:
+            if not td or td in failed_dirs:
+                continue
+            if td in succeeded_dirs or not baseline_ready:
+                pop_dir_once(td, tag=tag)
+            else:
+                pending_check.append(td)
+        if pending_check:
+            threading.Thread(
+                target=_verify_and_enqueue_completed_dirs_bg,
+                args=(pending_check, baseline_snap, failed_dirs),
+                daemon=True,
+            ).start()
 
     callbacks = list(state.mrq_session_finished_callbacks.values())
     for fn in callbacks:
@@ -326,8 +406,9 @@ def ensure_mrq_render_finish_monitor_active(target_out_dir="", tag="RenderLayer"
             # 先在主线程排出后台扫描发现的已完成目录
             pending_to_pop = []
             with state.mrq_lock:
+                failed_snap = set(state.mrq_failed_dirs)
                 if state.mrq_pending_pop_dirs:
-                    pending_to_pop = list(state.mrq_pending_pop_dirs)
+                    pending_to_pop = [d for d in state.mrq_pending_pop_dirs if d not in failed_snap]
                     state.mrq_pending_pop_dirs.clear()
             for p_dir in pending_to_pop:
                 pop_dir_once(p_dir, tag=tag)

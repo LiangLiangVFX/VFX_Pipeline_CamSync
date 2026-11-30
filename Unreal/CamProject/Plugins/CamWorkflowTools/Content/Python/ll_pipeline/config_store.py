@@ -10,6 +10,7 @@ import json
 import copy
 import time
 import atexit
+import threading
 
 try:
     import unreal  # type: ignore[import-not-found]
@@ -64,10 +65,18 @@ def _write_json_atomic(cfg_path, data, tag="Pipeline"):
     parent_dir = os.path.dirname(os.path.abspath(cfg_path))
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
-    tmp_path = f"{cfg_path}.{os.getpid()}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
-    os.replace(tmp_path, cfg_path)
+    tmp_path = f"{cfg_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=4)
+        os.replace(tmp_path, cfg_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        raise
     try:
         st = os.stat(cfg_path)
         _CACHE_STATE["mtime_ns"] = st.st_mtime_ns

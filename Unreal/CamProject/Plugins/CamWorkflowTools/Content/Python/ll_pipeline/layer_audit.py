@@ -14,6 +14,24 @@ DEFAULT_MIN_VALID_IMAGE_BYTES = 64
 _FRAME_TAIL_RE = re.compile(r"[._](\d+)$")
 
 
+def _is_valid_render_image_file(file_path, file_size, min_valid_bytes=DEFAULT_MIN_VALID_IMAGE_BYTES):
+    """校验渲染图片非空且非半截坏头（兼顾全零块与截断 EXR Header）"""
+    if int(file_size) < int(min_valid_bytes):
+        return False
+    try:
+        with open(file_path, "rb") as f:
+            head = f.read(8)
+        if not head or len(head) < min(8, int(file_size)):
+            return False
+        if head == b"\x00" * len(head):
+            return False
+        if str(file_path).lower().endswith(".exr") and head[:4] == b"\x76\x2f\x31\x01" and int(file_size) < 256:
+            return False
+    except Exception:
+        pass
+    return True
+
+
 def compress_frames_to_segments(frames):
     """将无序或离散整数帧集合压缩为连续闭区间列表 [(start, end), ...]"""
     if not frames:
@@ -146,32 +164,37 @@ def audit_shot_version_layers(
     total_files_scanned = 0
 
     if dir_exists:
-        try:
-            with os.scandir(norm_render) as it:
-                for entry in it:
-                    if not entry.is_file():
-                        continue
-                    total_files_scanned += 1
-                    matched_seq, f_num, prefix = match_render_image_to_layer(entry.name, sorted_seq_names)
-                    if f_num is None:
-                        continue
-                    try:
-                        f_size = int(entry.stat().st_size)
-                    except Exception:
-                        f_size = 0
+        def _collect_image_entries(root_d, depth=0):
+            try:
+                with os.scandir(root_d) as it:
+                    for entry in it:
+                        if entry.is_file():
+                            yield entry
+                        elif depth < 1 and entry.is_dir():
+                            yield from _collect_image_entries(entry.path, depth=depth + 1)
+            except Exception:
+                return
 
-                    is_good = f_size >= int(min_valid_bytes)
-                    if matched_seq is not None:
-                        seen_all_frames.add(f_num)
-                        if is_good:
-                            good_by_seq[matched_seq].add(f_num)
-                        else:
-                            bad_by_seq[matched_seq].add(f_num)
-                    else:
-                        if prefix:
-                            unmatched_counts[prefix] = unmatched_counts.get(prefix, 0) + 1
-        except Exception:
-            pass
+        for entry in _collect_image_entries(norm_render):
+            total_files_scanned += 1
+            matched_seq, f_num, prefix = match_render_image_to_layer(entry.name, sorted_seq_names)
+            if f_num is None:
+                continue
+            try:
+                f_size = int(entry.stat().st_size)
+            except Exception:
+                f_size = 0
+
+            is_good = _is_valid_render_image_file(entry.path, f_size, min_valid_bytes=min_valid_bytes)
+            if matched_seq is not None:
+                seen_all_frames.add(f_num)
+                if is_good:
+                    good_by_seq[matched_seq].add(f_num)
+                else:
+                    bad_by_seq[matched_seq].add(f_num)
+            else:
+                if prefix:
+                    unmatched_counts[prefix] = unmatched_counts.get(prefix, 0) + 1
 
     has_explicit_range = (
         start_frame is not None
@@ -212,21 +235,21 @@ def audit_shot_version_layers(
             extra_frames = sorted(valid_set - expected_set)
             missing_set = expected_set - raw_good - bad_set
             corrupt_in_range = bad_set & expected_set
-            patch_set = (expected_set - valid_in_range) | bad_set
+            patch_set = (expected_set - valid_in_range) | corrupt_in_range
         else:
             valid_in_range = valid_set
             extra_frames = []
             missing_set = set()
-            corrupt_in_range = bad_set
+            corrupt_in_range = set(bad_set)
             patch_set = set(bad_set)
 
         valid_cnt = len(valid_in_range)
-        corrupt_cnt = len(bad_set)
+        corrupt_cnt = len(corrupt_in_range)
         missing_cnt = len(missing_set)
         patch_frames = sorted(patch_set)
         patch_segments = compress_frames_to_segments(patch_frames)
         missing_segments = compress_frames_to_segments(missing_set)
-        corrupt_segments = compress_frames_to_segments(corrupt_in_range | bad_set)
+        corrupt_segments = compress_frames_to_segments(corrupt_in_range)
 
         if not spec["exists_in_ue"] and valid_cnt == 0 and corrupt_cnt == 0:
             status = "no_sequence"
@@ -266,7 +289,7 @@ def audit_shot_version_layers(
             "corrupt_count": corrupt_cnt,
             "patch_count": len(patch_frames),
             "missing_frames": sorted(missing_set),
-            "corrupt_frames": sorted(bad_set),
+            "corrupt_frames": sorted(corrupt_in_range),
             "patch_frames": patch_frames,
             "missing_segments": missing_segments,
             "corrupt_segments": corrupt_segments,

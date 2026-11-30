@@ -45,6 +45,9 @@ class PipelineRuntimeState(object):
         self.mrq_last_scan_ts = 0.0
         self.mrq_scan_in_flight = False
         self.mrq_pending_pop_dirs = []
+        self.mrq_failed_dirs = set()
+        self.mrq_succeeded_dirs = set()
+        self.mrq_executor_success = None
         self.mrq_last_render_out_dir = ""
         self.mrq_last_render_out_dirs = []
         self.mrq_session_finished_callbacks = {}

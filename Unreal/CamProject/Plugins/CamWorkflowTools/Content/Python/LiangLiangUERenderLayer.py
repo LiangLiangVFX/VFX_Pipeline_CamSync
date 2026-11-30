@@ -23,6 +23,7 @@ Contact: liangliangvfx@gmail.com
 import os
 import re
 import sys
+import time
 import shutil
 import threading
 import webbrowser
@@ -328,6 +329,11 @@ class UERenderLayerPipeline(object):
                 sec = cam_cut_track.add_section()
                 sec.set_range(int(start_f), int(end_f_exc))
                 sections = [sec]
+            elif len(sections) == 1 and start_f is not None and end_f_exc is not None:
+                try:
+                    sections[0].set_range(int(start_f), int(end_f_exc))
+                except Exception:
+                    pass
 
             binding_id = unreal.MovieSceneObjectBindingID()
             binding_id.set_editor_property("guid", target_cam_binding.get_id())
@@ -339,6 +345,63 @@ class UERenderLayerPipeline(object):
                     sec.set_editor_property("camera_binding_id", binding_id)
         except Exception as exc:
             log_warn("RenderLayer", f"校验镜头相机绑定提示 ({level_seq.get_name()}): {exc}")
+
+    def _sync_existing_layer_sequence_ranges(self, level_seq, start_f, end_f_exc):
+        """确保重入列/补渲时，已有子序列的 CameraCut/显隐/MPC/CVar 轨道区间随母版最新范围同步更新"""
+        if not self._is_uobject_valid(level_seq) or start_f is None or end_f_exc is None:
+            return False
+        s_int = int(start_f)
+        e_int = int(end_f_exc)
+        warmup_s = s_int - 100
+        changed = False
+        cvar_track_cls = getattr(unreal, "MovieSceneCVarTrack", None)
+
+        try:
+            fps_rate = level_seq.get_display_rate() if hasattr(level_seq, "get_display_rate") else None
+            fps_float = float(fps_rate.numerator) / float(fps_rate.denominator) if (fps_rate and getattr(fps_rate, "denominator", 0)) else 25.0
+            fps_float = max(1.0, fps_float)
+
+            if int(level_seq.get_playback_start()) != s_int or int(level_seq.get_playback_end()) != e_int:
+                level_seq.set_playback_start(s_int)
+                level_seq.set_playback_end(e_int)
+                if hasattr(level_seq, "set_view_range_start"):
+                    level_seq.set_view_range_start(float(s_int) / fps_float)
+                if hasattr(level_seq, "set_view_range_end"):
+                    level_seq.set_view_range_end(float(e_int) / fps_float)
+                if hasattr(level_seq, "set_work_range_start"):
+                    level_seq.set_work_range_start(float(s_int) / fps_float)
+                if hasattr(level_seq, "set_work_range_end"):
+                    level_seq.set_work_range_end(float(e_int) / fps_float)
+                changed = True
+
+            for track in list(level_seq.get_tracks() or []):
+                is_target_range_track = False
+                if isinstance(track, unreal.MovieSceneLevelVisibilityTrack):
+                    is_target_range_track = True
+                elif cvar_track_cls and isinstance(track, cvar_track_cls):
+                    is_target_range_track = True
+                elif isinstance(track, unreal.MovieSceneMaterialParameterCollectionTrack):
+                    mpc_ref = None
+                    try:
+                        mpc_ref = track.get_editor_property("mpc")
+                    except Exception:
+                        pass
+                    if mpc_ref is None or "mpc_global_emiss" in mpc_ref.get_name().lower():
+                        is_target_range_track = True
+
+                if is_target_range_track:
+                    for sec in (track.get_sections() or []):
+                        try:
+                            cur_s = int(sec.get_start_frame()) if hasattr(sec, "get_start_frame") else None
+                            cur_e = int(sec.get_end_frame()) if hasattr(sec, "get_end_frame") else None
+                            if cur_s != warmup_s or cur_e != e_int:
+                                sec.set_range(warmup_s, e_int)
+                                changed = True
+                        except Exception:
+                            pass
+        except Exception as exc:
+            log_warn("RenderLayer", f"同步已有序列帧范围提示 ({level_seq.get_name()}): {exc}")
+        return changed
 
     def _is_valid_sublevel_name(self, name_str):
         if not name_str:
@@ -1042,9 +1105,16 @@ class UERenderLayerPipeline(object):
         if not mpc_asset:
             return False
         try:
+            target_name_low = str(mpc_asset.get_name()).lower() if self._is_uobject_valid(mpc_asset) else "mpc_global_emiss"
             for track in list(level_seq.get_tracks()):
                 if isinstance(track, unreal.MovieSceneMaterialParameterCollectionTrack):
-                    level_seq.remove_track(track)
+                    mpc_ref = None
+                    try:
+                        mpc_ref = track.get_editor_property("mpc")
+                    except Exception:
+                        pass
+                    if mpc_ref is None or mpc_ref.get_name().lower() == target_name_low or "mpc_global_emiss" in mpc_ref.get_name().lower():
+                        level_seq.remove_track(track)
 
             mpc_track = level_seq.add_track(unreal.MovieSceneMaterialParameterCollectionTrack)
             mpc_track.set_editor_property("mpc", mpc_asset)
@@ -1256,20 +1326,37 @@ class UERenderLayerPipeline(object):
             if aa_setting:
                 if hasattr(aa_setting, "set_is_enabled"):
                     aa_setting.set_is_enabled(True)
-                cur_warmup = int(getattr(aa_setting, "engine_warm_up_count", 0))
-                if cur_warmup < 32:
+                cur_warmup = int(getattr(aa_setting, "engine_warm_up_count", 0) or 0)
+                if cur_warmup <= 0:
                     aa_setting.engine_warm_up_count = 32
                 if hasattr(aa_setting, "render_warm_up_frames"):
                     aa_setting.render_warm_up_frames = True
         except Exception as exc:
             log_warn("RenderLayer", f"配置独立 AntiAliasing 提示: {exc}")
 
+        polluted_cvar_names = {c.lower() for c in POLLUTED_MRQ_CVARS}
+        managed_showflags = {k.lower() for k in CVAR_DEFAULT_RESTORE.keys()}
+        managed_asset_names = {"cvar_heightfog_only", "cvar_easyfog_only", "cvar_default_restore"}
         try:
             if hasattr(config, "get_user_settings"):
                 for s_item in config.get_user_settings():
                     if isinstance(s_item, unreal.MoviePipelineConsoleVariableSetting):
                         if hasattr(s_item, "console_variable_presets"):
-                            s_item.console_variable_presets = []
+                            cur_presets = list(s_item.console_variable_presets or [])
+                            kept_presets = []
+                            for p_item in cur_presets:
+                                if not self._is_uobject_valid(p_item):
+                                    continue
+                                p_name_low = str(p_item.get_name()).strip().lower()
+                                if p_name_low in managed_asset_names:
+                                    continue
+                                resolved_asset = p_item.resolve_object() if hasattr(p_item, "resolve_object") else p_item
+                                cmd_names = [c.strip().lower() for c in self._get_existing_command_names_in_asset(resolved_asset)]
+                                if any(c in managed_showflags or c in polluted_cvar_names for c in cmd_names):
+                                    continue
+                                kept_presets.append(p_item)
+                            if len(kept_presets) != len(cur_presets):
+                                s_item.console_variable_presets = kept_presets
         except Exception:
             pass
 
@@ -1403,7 +1490,7 @@ class UERenderLayerPipeline(object):
                 if hasattr(executor, "on_executor_finished_delegate"):
                     def _on_exec_done(exec_obj, success):
                         try:
-                            mrq_monitor.finish_render_session(tag="RenderLayer")
+                            mrq_monitor.record_executor_finished(success=bool(success), tag="RenderLayer")
                         except Exception as exc:
                             log_warn("RenderLayer", f"队列渲染完成回调提示: {exc}")
 
@@ -1413,7 +1500,7 @@ class UERenderLayerPipeline(object):
                         log_warn("RenderLayer", f"绑定队列完成委托提示: {exc}")
             return True, "已成功启动 Movie Render Queue 本地渲染！每个镜头的全部分层渲染完成后将自动弹出对应的输出文件夹。"
         except Exception as exc:
-            mrq_monitor.finish_render_session(tag="RenderLayer")
+            mrq_monitor.finish_render_session(tag="RenderLayer", executor_success=False)
             return False, f"启动渲染异常: {exc}"
 
     # =========================================================================
@@ -1441,17 +1528,42 @@ class UERenderLayerPipeline(object):
             return os.path.join(os.path.dirname(clean_u), "publish").replace('\\', '/')
         return os.path.join(clean_u, "publish").replace('\\', '/')
 
-    def _derive_ue_dir_from_any_disk_path(self, raw_disk_path, ep, shot):
+    def _is_path_exists_fast(self, path_str, timeout_sec=0.45, anchor_cache=None):
+        """带离线存储根锚点 TTL 缓存与超时隔离的路径可达性判断，杜绝主线程卡死"""
+        clean_p = str(path_str or "").strip()
+        if not clean_p:
+            return False
+        anchor = ue_helpers.extract_storage_anchor(clean_p)
+        offline_ttl_cache = getattr(self, "_offline_anchor_ttl_cache", None)
+        if offline_ttl_cache is None:
+            offline_ttl_cache = {}
+            self._offline_anchor_ttl_cache = offline_ttl_cache
+
+        now_m = time.monotonic()
+        if anchor:
+            bad_ts = offline_ttl_cache.get(anchor)
+            if bad_ts is not None and (now_m - bad_ts) < 6.0:
+                if isinstance(anchor_cache, dict):
+                    anchor_cache[anchor] = "offline"
+                return False
+
+        reach = ue_helpers.probe_dir_reachability(clean_p, timeout_sec=timeout_sec, anchor_cache=anchor_cache)
+        if reach in ("offline", "timeout") and anchor:
+            offline_ttl_cache[anchor] = now_m
+            return False
+        return reach == "exists"
+
+    def _derive_ue_dir_from_any_disk_path(self, raw_disk_path, ep, shot, anchor_cache=None):
         if not raw_disk_path:
             return ""
         clean_p = os.path.normpath(str(raw_disk_path).strip()).replace('\\', '/')
-        if os.path.isfile(clean_p) or clean_p.lower().endswith(".fbx"):
+        if clean_p.lower().endswith(".fbx") or (self._is_path_exists_fast(clean_p, anchor_cache=anchor_cache) and os.path.isfile(clean_p)):
             chk = os.path.dirname(clean_p)
         else:
             chk = clean_p.rstrip('/')
 
         chk = self._strip_publish_or_version_suffix(chk)
-        if not os.path.exists(chk):
+        if not self._is_path_exists_fast(chk, anchor_cache=anchor_cache):
             return ""
 
         if os.path.basename(chk).lower() == "ue":
@@ -1463,7 +1575,7 @@ class UERenderLayerPipeline(object):
             base_low = os.path.basename(cur).lower()
             if base_low == "ue":
                 return cur
-            if os.path.exists(os.path.join(cur, "ue")):
+            if self._is_path_exists_fast(os.path.join(cur, "ue"), anchor_cache=anchor_cache):
                 return os.path.join(cur, "ue").replace('\\', '/')
             if base_low in (str(shot).lower(), f"shot_{shot}".lower(), f"{ep.lower()}_{shot}".lower()):
                 shot_dir_cand = cur
@@ -1478,7 +1590,7 @@ class UERenderLayerPipeline(object):
                 break
             cur = parent
 
-        if shot_dir_cand and os.path.exists(shot_dir_cand):
+        if shot_dir_cand and self._is_path_exists_fast(shot_dir_cand, anchor_cache=anchor_cache):
             return os.path.join(shot_dir_cand, "ue").replace('\\', '/')
 
         if re.search(r'/ep\d+/\d{3,5}', chk, re.IGNORECASE):
@@ -1489,16 +1601,20 @@ class UERenderLayerPipeline(object):
         return ""
 
     def detect_linked_ue_output_root(self, ep, shot, master_seq=None):
-        """四级联动检测当前镜头的 UE 渲染输出根目录 (不弹窗)"""
+        """四级联动检测当前镜头的 UE 渲染输出根目录 (不弹窗，且带离线网盘防卡死隔离)"""
         cfg = self.load_config()
         shot_key = f"{ep.upper()}_{shot}"
+        anchor_cache = {}
 
         ue_root_map = cfg.get("shot_ue_root_map", {})
         saved_ue_dir = str(ue_root_map.get(shot_key, "")).strip()
         if saved_ue_dir:
             norm_s = self._strip_publish_or_version_suffix(saved_ue_dir)
-            parent_check = os.path.dirname(norm_s) if not os.path.exists(norm_s) else norm_s
-            if os.path.exists(parent_check):
+            reach_s = ue_helpers.probe_dir_reachability(norm_s, timeout_sec=0.45, anchor_cache=anchor_cache)
+            if reach_s in ("exists", "missing"):
+                return norm_s
+            parent_check = os.path.dirname(norm_s)
+            if parent_check and self._is_path_exists_fast(parent_check, anchor_cache=anchor_cache):
                 return norm_s
 
         shot_map = cfg.get("shot_disk_map", {})
@@ -1510,7 +1626,7 @@ class UERenderLayerPipeline(object):
                     break
 
         if fbx_path:
-            derived = self._derive_ue_dir_from_any_disk_path(fbx_path, ep, shot)
+            derived = self._derive_ue_dir_from_any_disk_path(fbx_path, ep, shot, anchor_cache=anchor_cache)
             if derived:
                 self.save_linked_ue_output_root(ep, shot, derived)
                 return derived
@@ -1526,7 +1642,7 @@ class UERenderLayerPipeline(object):
                         seq_p_struct = img_src.get_editor_property("sequence_path")
                         raw_bg_p = str(seq_p_struct.path).strip() if seq_p_struct else ""
                         if raw_bg_p:
-                            derived = self._derive_ue_dir_from_any_disk_path(raw_bg_p, ep, shot)
+                            derived = self._derive_ue_dir_from_any_disk_path(raw_bg_p, ep, shot, anchor_cache=anchor_cache)
                             if derived:
                                 self.save_linked_ue_output_root(ep, shot, derived)
                                 return derived
@@ -1536,14 +1652,17 @@ class UERenderLayerPipeline(object):
         for fallback_raw in (cfg.get("last_ue_root_dir", ""), cfg.get("last_fbx_path", "")):
             if not fallback_raw:
                 continue
-            cand_dir = self._derive_ue_dir_from_any_disk_path(fallback_raw, ep, shot) or self._strip_publish_or_version_suffix(fallback_raw)
+            cand_dir = (
+                self._derive_ue_dir_from_any_disk_path(fallback_raw, ep, shot, anchor_cache=anchor_cache)
+                or self._strip_publish_or_version_suffix(fallback_raw)
+            )
             if cand_dir:
                 has_shot_tpl = bool(re.search(r'/ep\d+/\d{3,5}/ue$', cand_dir, re.IGNORECASE))
                 if not has_shot_tpl and not ue_helpers.matches_shot_token(cand_dir, shot):
                     continue
                 replaced = re.sub(r'/ep\d+/\d{3,5}/ue$', f"/{ep.lower()}/{shot}/ue", cand_dir, flags=re.IGNORECASE)
                 proj_parent = os.path.dirname(os.path.dirname(os.path.dirname(replaced)))
-                if os.path.exists(proj_parent):
+                if self._is_path_exists_fast(proj_parent, anchor_cache=anchor_cache):
                     self.save_linked_ue_output_root(ep, shot, replaced)
                     return replaced
 
@@ -2189,6 +2308,11 @@ class UERenderLayerPipeline(object):
         created_jobs_count = 0
         for seq_obj, default_pk, layer_k in queued_items:
             self.ensure_sequence_camera_cut_bound_to_shot(seq_obj, shot, start_f, end_f_exc)
+            if self._sync_existing_layer_sequence_ranges(seq_obj, start_f, end_f_exc):
+                try:
+                    self.asset_sub.save_asset(seq_obj.get_path_name().split('.')[0], only_if_is_dirty=True)
+                except Exception:
+                    pass
 
             final_pk = self.resolve_preset_key_for_sequence(seq_obj.get_name(), default_pk)
             target_preset = presets.get(final_pk)
@@ -2392,6 +2516,8 @@ class UERenderLayerPipeline(object):
                 self.asset_sub.save_asset(layer_seq_path, only_if_is_dirty=False)
                 queued_jobs_info.append((dup_seq, preset_key, vis_lvls if vis_lvls else ["主关卡默认场景"], suffix))
         else:
+            # 切到多层模式时清理单层模式下可能残留在母版的 MPC_Global_Emiss 控制轨道
+            self.strip_global_emiss_mpc_track(master_seq)
             self.asset_sub.save_asset(master_pkg_path, only_if_is_dirty=True)
             layer_specs = [
                 ("env",  scence_lvls + cls_lvls["env"],  "beauty", 0.0, cvar_assets_map.get("restore")),
@@ -3272,6 +3398,9 @@ def _open_layer_audit_and_patch_dialog(
     row_pool = []
     active_rows = []
     scan_tok = [0]
+    rendering_rows_guard = [False]
+    last_rendered_ver_ref = [None]
+    user_manual_sel = {}
 
     lbl_sel_stat = tk.Label(
         btn_bar_inner, text="已勾选 0 层", fg=C_TEXT_SUB, bg="#11151E",
@@ -3526,6 +3655,8 @@ def _open_layer_audit_and_patch_dialog(
         }
 
         def _sync_slot(*_args, s=slot):
+            if not rendering_rows_guard[0] and s.get("can_select") and s.get("report"):
+                user_manual_sel[s["report"]["layer_key"]] = bool(s["var"].get())
             _sync_slate_row_visual(
                 s["frame"], s["cb"], s["var"], s["row_labels"],
                 s["base_bg"], can_select=s["can_select"],
@@ -3553,6 +3684,10 @@ def _open_layer_audit_and_patch_dialog(
         )
 
         chosen_v = audit_res.get("target_version") or "v001"
+        is_same_ver_rescan = (last_rendered_ver_ref[0] == chosen_v)
+        if not is_same_ver_rescan:
+            user_manual_sel.clear()
+            last_rendered_ver_ref[0] = chosen_v
         target_ver_var.set(chosen_v)
         if lbl_ver_btn and lbl_ver_btn.winfo_exists():
             lbl_ver_btn.config(text=chosen_v)
@@ -3605,17 +3740,29 @@ def _open_layer_audit_and_patch_dialog(
             lbl_empty_hint.config(text="当前镜头下未找到任何分层或母版序列。", fg=C_TEXT_MUTED)
             lbl_empty_hint.pack(fill="x")
         else:
-            for idx, rep in enumerate(layers):
-                slot = _get_or_create_row_slot(idx)
-                bg_r = "#141821" if idx % 2 == 0 else "#10141B"
-                can_sel = bool(rep.get("exists_in_ue", False))
-                default_chk = bool(can_sel and rep.get("need_patch", False))
+            rendering_rows_guard[0] = True
+            try:
+                for idx, rep in enumerate(layers):
+                    slot = _get_or_create_row_slot(idx)
+                    bg_r = "#141821" if idx % 2 == 0 else "#10141B"
+                    can_sel = bool(rep.get("exists_in_ue", False))
+                    lk = rep.get("layer_key", "")
+                    if is_same_ver_rescan and can_sel and lk in user_manual_sel:
+                        default_chk = bool(user_manual_sel[lk])
+                    else:
+                        default_chk = bool(can_sel and rep.get("need_patch", False))
 
-                slot["can_select"] = can_sel
-                slot["need_patch"] = bool(rep.get("need_patch", False))
-                slot["report"] = rep
-                slot["base_bg"] = bg_r
-                slot["var"].set(default_chk)
+                    slot["can_select"] = can_sel
+                    slot["need_patch"] = bool(rep.get("need_patch", False))
+                    slot["report"] = rep
+                    slot["base_bg"] = bg_r
+                    slot["var"].set(default_chk)
+            finally:
+                rendering_rows_guard[0] = False
+            for idx, rep in enumerate(layers):
+                slot = row_pool[idx]
+                can_sel = slot["can_select"]
+                bg_r = slot["base_bg"]
                 slot["l_key"].config(text=rep["layer_key"], fg=C_ACCENT_CYAN if can_sel else C_TEXT_MUTED, bg=bg_r)
 
                 seq_disp = str(rep["seq_name"])
@@ -3752,6 +3899,9 @@ def _open_layer_audit_and_patch_dialog(
             def _apply():
                 if my_tok != scan_tok[0] or not dlg.winfo_exists():
                     return
+                fresh_qc, fresh_qt = _collect_shot_queue_counts()
+                payload["queue_counts"] = fresh_qc
+                payload["queue_total_shot"] = fresh_qt
                 _render_audit_rows(payload)
 
             tk_ui_kit.defer_tk_action(_apply)
@@ -5661,7 +5811,11 @@ def show_render_layer_dialog():
             try:
                 sel_paths = unreal.EditorUtilityLibrary.get_current_content_browser_path()
                 if sel_paths:
-                    light_dir_var.set(str(sel_paths))
+                    p_str = str(sel_paths).strip()
+                    if p_str.startswith("/All/"):
+                        p_str = p_str[4:]
+                    if p_str:
+                        light_dir_var.set(p_str)
             except Exception as exc:
                 log_warn("RenderLayer", f"获取内容浏览器目录提示: {exc}")
 

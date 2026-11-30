@@ -39,6 +39,7 @@ _SAVED_DIR_FALLBACK = os.path.dirname(CONFIG_FILE_PATH)
 TEMP_WORKER_DIR = os.path.normpath(os.path.join(_SAVED_DIR_FALLBACK, "Temp"))
 DEPTH_PRO_WORKER_PATH = os.path.join(TEMP_WORKER_DIR, "ll_depth_pro_worker.py")
 DEPTH_PRO_DAEMON_INFO_PATH = os.path.join(TEMP_WORKER_DIR, "ll_depth_pro_daemon.json")
+DEPTH_PRO_DAEMON_LOG_PATH = os.path.join(TEMP_WORKER_DIR, "ll_depth_pro_daemon.log")
 
 TOOL_VERSION_TAG = "5.15"
 
@@ -47,6 +48,48 @@ _DIST_SLATE_TICK_HANDLE = getattr(sys, "_LL_DIST_SLATE_TICK_HANDLE", None)
 _ASYNC_PLATE_JOBS = []
 _ASYNC_JOB_TICK_HANDLE = None
 _RAW_VERSION_CACHE = {}
+_RESIDENT_DAEMON_PROC = None
+_RESIDENT_DAEMON_CKPT = ""
+
+
+def _recv_socket_json_line(sock, chunk_size=4096):
+    """按行完整读取本地 Daemon Socket 回包，避免超过单次 recv 缓冲区时被截断"""
+    chunks = []
+    while True:
+        chunk = sock.recv(chunk_size)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        if b"\n" in chunk:
+            break
+    raw_str = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+    if not raw_str:
+        return {}
+    first_line = raw_str.splitlines()[0].strip()
+    return json.loads(first_line)
+
+
+def _float_fps_to_frame_rate_pair(fps_val):
+    """将常见影视浮点帧率精确换算为 UE FrameRate (numerator, denominator)"""
+    try:
+        fps_f = max(1.0, float(fps_val))
+    except Exception:
+        return 25, 1, 25.0
+    ntsc_presets = (
+        (23.976, 24000, 1001),
+        (29.97, 30000, 1001),
+        (47.952, 48000, 1001),
+        (59.94, 60000, 1001),
+        (119.88, 120000, 1001),
+    )
+    for ref_f, num, den in ntsc_presets:
+        if abs(fps_f - ref_f) < 0.01:
+            return num, den, float(num) / float(den)
+    if abs(fps_f - round(fps_f)) < 1e-3:
+        n_int = max(1, int(round(fps_f)))
+        return n_int, 1, float(n_int)
+    num = max(1000, int(round(fps_f * 1000.0)))
+    return num, 1000, float(num) / 1000.0
 
 DERIVED_SEQ_SUFFIXES = ue_helpers.DERIVED_SEQ_SUFFIXES
 
@@ -455,12 +498,14 @@ class UECamWorkflowPipeline(object):
         merged.update(dist_cfg)
         return merged
 
-    def save_distance_settings(self, updates_dict):
+    def save_distance_settings(self, updates_dict, debounce_sec=0.0):
         cfg = self.load_config()
         cur = self.get_distance_settings()
         cur.update(updates_dict)
+        if cfg.get("image_plate_distance") == cur:
+            return cur
         cfg["image_plate_distance"] = cur
-        self.save_config(cfg)
+        self.save_config(cfg, debounce_sec=debounce_sec)
         return cur
 
     def scan_existing_shot_directory(self):
@@ -565,6 +610,7 @@ class UECamWorkflowPipeline(object):
             "shot_raw_version_map",
         )
 
+        valid_shots_in_map = {str(k).split("_")[-1].upper() for k in valid_seq_map.keys()}
         dirty = False
         for m_name in map_keys_to_clean:
             sub_dict = cfg.get(m_name)
@@ -574,6 +620,11 @@ class UECamWorkflowPipeline(object):
                 sk_up = str(sk).upper()
                 if sk_up not in valid_seq_map:
                     sh_num = sk_up.split("_")[-1] if "_" in sk_up else sk_up
+                    if sh_num in valid_shots_in_map:
+                        # 同镜头号已被有效剧集占用，该旧集数键确认失效，直接清理防止跨集误保留
+                        sub_dict.pop(sk, None)
+                        dirty = True
+                        continue
                     c_act, p_act = self.find_scene_camera_and_plate(sh_num)
                     if not self._is_actor_valid(c_act) and not self._is_actor_valid(p_act):
                         sub_dict.pop(sk, None)
@@ -1066,6 +1117,7 @@ class UECamWorkflowPipeline(object):
         self.save_config(cfg)
 
     def _query_running_daemon_port(self, expected_ckpt=""):
+        global _RESIDENT_DAEMON_PROC, _RESIDENT_DAEMON_CKPT
         if not os.path.isfile(DEPTH_PRO_DAEMON_INFO_PATH):
             return 0
         try:
@@ -1074,22 +1126,50 @@ class UECamWorkflowPipeline(object):
             port = int(info.get("port", 0))
             if port <= 0:
                 return 0
+            exp_norm = os.path.normpath(expected_ckpt).replace("\\", "/").lower() if expected_ckpt else ""
+            run_ckpt = str(info.get("checkpoint", "")).strip()
+            run_norm = os.path.normpath(run_ckpt).replace("\\", "/").lower() if run_ckpt else ""
+            ckpt_mismatch = bool(exp_norm and run_norm and exp_norm != run_norm) or (bool(exp_norm) and not run_norm)
+
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(0.25)
+            s.settimeout(0.15)
             s.connect(("127.0.0.1", port))
+            if ckpt_mismatch:
+                try:
+                    s.sendall(b'{"cmd":"shutdown"}\n')
+                    _recv_socket_json_line(s)
+                except Exception:
+                    pass
+                s.close()
+                try:
+                    if os.path.isfile(DEPTH_PRO_DAEMON_INFO_PATH):
+                        os.remove(DEPTH_PRO_DAEMON_INFO_PATH)
+                except Exception:
+                    pass
+                _RESIDENT_DAEMON_PROC = None
+                _RESIDENT_DAEMON_CKPT = ""
+                return 0
+
             s.sendall(b'{"cmd":"ping"}\n')
-            resp_raw = s.recv(4096).decode("utf-8", errors="ignore").strip()
+            resp_data = _recv_socket_json_line(s)
             s.close()
-            if resp_raw and json.loads(resp_raw).get("pong"):
+            if resp_data.get("pong"):
                 return port
         except Exception:
             pass
         return 0
 
     def ensure_resident_daemon_started(self, py_exe, ckpt_path=""):
+        global _RESIDENT_DAEMON_PROC, _RESIDENT_DAEMON_CKPT
         port = self._query_running_daemon_port(ckpt_path)
         if port > 0:
             return port
+
+        if _RESIDENT_DAEMON_PROC is not None and _RESIDENT_DAEMON_PROC.poll() is None:
+            exp_norm = os.path.normpath(ckpt_path).replace("\\", "/").lower() if ckpt_path else ""
+            if not exp_norm or exp_norm == _RESIDENT_DAEMON_CKPT:
+                # 守护进程已处于模型加载启动窗口期，避免重复拉起多个重进程
+                return 0
 
         worker_py = self.ensure_depth_pro_worker_script()
         cmd = [
@@ -1104,13 +1184,19 @@ class UECamWorkflowPipeline(object):
 
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
-            subprocess.Popen(
-                cmd,
-                env=self._get_clean_external_env(),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creation_flags
-            )
+            os.makedirs(TEMP_WORKER_DIR, exist_ok=True)
+            log_fh = open(DEPTH_PRO_DAEMON_LOG_PATH, "w", encoding="utf-8", errors="replace")
+            try:
+                _RESIDENT_DAEMON_PROC = subprocess.Popen(
+                    cmd,
+                    env=self._get_clean_external_env(),
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    creationflags=creation_flags
+                )
+            finally:
+                log_fh.close()
+            _RESIDENT_DAEMON_CKPT = os.path.normpath(ckpt_path).replace("\\", "/").lower() if ckpt_path else ""
         except Exception as e:
             print(f"[CamWorkflow] 启动常驻推理守护进程提示: {e}")
         return 0
@@ -1129,12 +1215,15 @@ class UECamWorkflowPipeline(object):
             return None, f"未找到 {ep} Shot {shot} 的未抠像源片序列，请在「底板测距」面板指定源片目录"
 
         infer_local_path = raw_frame_path
+        copied_temp_path = ""
         try:
             os.makedirs(TEMP_WORKER_DIR, exist_ok=True)
             ext = os.path.splitext(raw_frame_path)[1] or ".jpg"
-            cached_frame = os.path.join(TEMP_WORKER_DIR, f"ll_raw_ref_{ep}_{shot}{ext}").replace('\\', '/')
+            unique_tag = f"{int(time.time() * 1000)}_{threading.get_ident()}"
+            cached_frame = os.path.join(TEMP_WORKER_DIR, f"ll_raw_ref_{ep}_{shot}_{unique_tag}{ext}").replace('\\', '/')
             shutil.copy2(raw_frame_path, cached_frame)
             infer_local_path = cached_frame
+            copied_temp_path = cached_frame
         except Exception:
             infer_local_path = raw_frame_path
 
@@ -1143,6 +1232,7 @@ class UECamWorkflowPipeline(object):
             "py_exe": py_exe,
             "ckpt_path": ckpt_path,
             "image": infer_local_path,
+            "temp_image_copy": copied_temp_path,
             "orig_image": raw_frame_path,
             "used_ver": used_ver,
             "resolved_dir": resolved_dir,
@@ -1458,8 +1548,8 @@ class UECamWorkflowPipeline(object):
                 img_source = asset_tools.create_asset(source_name, bg_folder, unreal.ImgMediaSource, img_source_factory)
 
             if img_source:
-                fps_int = int(round(float(fps_val)))
-                frame_rate = unreal.FrameRate(numerator=fps_int, denominator=1)
+                fps_num, fps_den, _ = _float_fps_to_frame_rate_pair(fps_val)
+                frame_rate = unreal.FrameRate(numerator=fps_num, denominator=fps_den)
                 img_source.set_editor_property("frame_rate_override", frame_rate)
 
                 if final_bg_path and os.path.exists(final_bg_path):
@@ -1643,8 +1733,8 @@ class UECamWorkflowPipeline(object):
             level_seq = asset_tools.create_asset(seq_name, target_folder, unreal.LevelSequence, factory)
             unreal.LevelSequenceEditorBlueprintLibrary.open_level_sequence(level_seq)
 
-        fps_int = int(round(float(fps_val)))
-        level_seq.set_display_rate(unreal.FrameRate(numerator=fps_int, denominator=1))
+        fps_num, fps_den, fps_exact = _float_fps_to_frame_rate_pair(fps_val)
+        level_seq.set_display_rate(unreal.FrameRate(numerator=fps_num, denominator=fps_den))
 
         import_settings = unreal.MovieSceneUserImportFBXSettings()
         import_settings.set_editor_property("create_cameras", True)
@@ -1694,10 +1784,10 @@ class UECamWorkflowPipeline(object):
 
         level_seq.set_playback_start(1)
         level_seq.set_playback_end(duration + 1)
-        level_seq.set_view_range_start(1.0 / fps_int)
-        level_seq.set_view_range_end(float(duration + 1) / fps_int)
-        level_seq.set_work_range_start(1.0 / fps_int)
-        level_seq.set_work_range_end(float(duration + 1) / fps_int)
+        level_seq.set_view_range_start(1.0 / fps_exact)
+        level_seq.set_view_range_end(float(duration + 1) / fps_exact)
+        level_seq.set_work_range_start(1.0 / fps_exact)
+        level_seq.set_work_range_end(float(duration + 1) / fps_exact)
 
         self.ensure_camera_cuts_full_range(level_seq, duration)
 
@@ -1834,7 +1924,7 @@ class UECamWorkflowPipeline(object):
                     task.replace_existing = True
                     task.save = True
                     task.options = import_options
-                    task.automated = False
+                    task.automated = True
 
                     unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
                     imported_mesh = asset_sub.load_asset(asset_pkg_path)
@@ -1870,22 +1960,22 @@ class UECamWorkflowPipeline(object):
             world = unreal.EditorLevelLibrary.get_editor_world()
             if not self._is_uobject_valid(world):
                 return None, None
-            cam_actors = list(unreal.GameplayStatics.get_all_actors_of_class(world, unreal.CineCameraActor) or [])
+            cam_actors = ue_helpers.find_actors_of_class(world, unreal.CineCameraActor)
             plate_cls = unreal.load_class(None, "/Script/ImagePlate.ImagePlate") or getattr(unreal, "ImagePlate", None)
-            plate_actors = list(unreal.GameplayStatics.get_all_actors_of_class(world, plate_cls) or []) if plate_cls else []
+            plate_actors = ue_helpers.find_actors_of_class(world, plate_cls) if plate_cls else []
         except Exception:
             return None, None
 
         target_plate = None
         target_cam = None
-        s_low = str(shot_hint or "").lower()
+        s_clean = str(shot_hint or "").strip()
 
         for act in plate_actors:
             if not self._is_actor_valid(act):
                 continue
             try:
-                lbl = act.get_actor_label().lower()
-                if not s_low or s_low in lbl:
+                lbl = act.get_actor_label()
+                if not s_clean or ue_helpers.matches_shot_token(lbl, s_clean):
                     target_plate = act
                     break
             except Exception:
@@ -1895,7 +1985,7 @@ class UECamWorkflowPipeline(object):
             try:
                 parent_act = target_plate.get_attach_parent_actor()
                 if self._is_actor_valid(parent_act) and isinstance(parent_act, unreal.CineCameraActor):
-                    if not s_low or s_low in parent_act.get_actor_label().lower():
+                    if not s_clean or ue_helpers.matches_shot_token(parent_act.get_actor_label(), s_clean):
                         target_cam = parent_act
             except Exception:
                 pass
@@ -1905,9 +1995,9 @@ class UECamWorkflowPipeline(object):
                 if not self._is_actor_valid(act):
                     continue
                 try:
-                    lbl = act.get_actor_label().lower()
+                    lbl = act.get_actor_label()
                     folder_low = str(act.get_folder_path()).lower() if hasattr(act, "get_folder_path") else ""
-                    if (s_low and s_low in lbl) or (not s_low and "!cam" in folder_low):
+                    if (s_clean and ue_helpers.matches_shot_token(lbl, s_clean)) or (not s_clean and "!cam" in folder_low):
                         target_cam = act
                         break
                 except Exception:
@@ -2028,8 +2118,30 @@ def _handle_plate_distance_failure(pipe, shot_name, shot_key, reason_txt, on_com
             pass
 
 
+def _cleanup_temp_job_image(job):
+    temp_copy = (job.get("params") or {}).get("temp_image_copy", "")
+    if temp_copy and os.path.isfile(temp_copy):
+        try:
+            os.remove(temp_copy)
+        except Exception:
+            pass
+
+
+def _read_daemon_failure_tail(max_lines=3):
+    if not os.path.isfile(DEPTH_PRO_DAEMON_LOG_PATH):
+        return ""
+    try:
+        with open(DEPTH_PRO_DAEMON_LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+        if lines:
+            return " | ".join(lines[-max_lines:])
+    except Exception:
+        pass
+    return ""
+
+
 def _poll_async_plate_jobs(delta_time):
-    global _ASYNC_PLATE_JOBS, _ASYNC_JOB_TICK_HANDLE
+    global _ASYNC_PLATE_JOBS, _ASYNC_JOB_TICK_HANDLE, _RESIDENT_DAEMON_PROC
     if getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False) or getattr(sys, "_LL_IS_EXECUTING_ACTION", False):
         return
 
@@ -2044,21 +2156,38 @@ def _poll_async_plate_jobs(delta_time):
 
     pipe = UECamWorkflowPipeline()
     remaining = []
+    now_t = time.time()
     for job in _ASYNC_PLATE_JOBS:
-        elapsed = time.time() - job["start_time"]
+        elapsed = now_t - job["start_time"]
         shot_name = job.get("shot_name", "")
         shot_key = job.get("shot_key", "")
         cb = job.get("on_complete_cb")
         out_json = job["out_json"]
 
         if elapsed > 180:
+            _cleanup_temp_job_image(job)
             _handle_plate_distance_failure(pipe, shot_name, shot_key, "推理超时 (180s)", on_complete_cb=cb)
             continue
 
         if not job.get("dispatched", False):
+            # 若外部 Depth Pro 守护进程提前崩溃退出，立即读取日志反馈失败，不再干等 180s
+            proc = _RESIDENT_DAEMON_PROC
+            if proc is not None and proc.poll() is not None:
+                exit_code = proc.returncode
+                _RESIDENT_DAEMON_PROC = None
+                err_tail = _read_daemon_failure_tail() or f"进程异常退出 (exit={exit_code})"
+                _cleanup_temp_job_image(job)
+                _handle_plate_distance_failure(pipe, shot_name, shot_key, f"Depth Pro 启动失败: {err_tail}", on_complete_cb=cb)
+                continue
+
             params = job["params"]
             port = job.get("port", 0)
             if port <= 0:
+                last_probe = float(job.get("last_probe_ts", 0.0) or 0.0)
+                if now_t - last_probe < 0.30:
+                    remaining.append(job)
+                    continue
+                job["last_probe_ts"] = now_t
                 port = pipe._query_running_daemon_port(params.get("ckpt_path", ""))
                 job["port"] = port
 
@@ -2079,15 +2208,16 @@ def _poll_async_plate_jobs(delta_time):
                     "output_json": out_json,
                 }
                 s.sendall((json.dumps(req_payload, ensure_ascii=False) + "\n").encode("utf-8"))
-                ack_raw = s.recv(4096).decode("utf-8", errors="ignore").strip()
+                ack = _recv_socket_json_line(s)
                 s.close()
-                ack = json.loads(ack_raw) if ack_raw else {}
                 if ack.get("ok"):
                     job["dispatched"] = True
                     remaining.append(job)
                 else:
+                    _cleanup_temp_job_image(job)
                     _handle_plate_distance_failure(pipe, shot_name, shot_key, ack.get("error", "投递失败"), on_complete_cb=cb)
             except Exception as exc:
+                _cleanup_temp_job_image(job)
                 _handle_plate_distance_failure(pipe, shot_name, shot_key, str(exc), on_complete_cb=cb)
             continue
 
@@ -2107,6 +2237,7 @@ def _poll_async_plate_jobs(delta_time):
             os.remove(out_json)
         except Exception:
             pass
+        _cleanup_temp_job_image(job)
 
         if res_data.get("ok"):
             dist_cm = float(res_data.get("plate_distance_cm", 400.0))
@@ -2365,6 +2496,7 @@ def show_image_plate_distance_dialog():
     win.configure(bg=C_BG_MAIN, highlightthickness=0, bd=0)
     win.attributes('-topmost', True)
     win.resizable(True, True)
+    tk_ui_kit.bind_dialog_dismiss_dropdown(win)
 
     win.option_add("*Frame.takeFocus", 0)
     win.option_add("*Label.takeFocus", 0)
@@ -2380,7 +2512,7 @@ def show_image_plate_distance_dialog():
         try:
             w = event.widget
             if w is not None:
-                active_pop = getattr(sys, "_LL_PLATE_ACTIVE_DROPDOWN_POPUP", None)
+                active_pop = getattr(sys, "_LL_ACTIVE_DROPDOWN_POPUP", None)
                 if active_pop is not None:
                     is_in_pop = str(w).startswith(str(active_pop))
                     is_trig = bool(getattr(w, "_is_dropdown_trigger", False))
@@ -3075,10 +3207,11 @@ def show_image_plate_distance_dialog():
         menu_frame_preset.add_command(label="  0  (序列首帧)", command=lambda: frame_off_var.set("0"))
         cur_d = cur_shot_raw_var.get().strip()
         total_imgs = 0
-        if cur_d and os.path.isdir(cur_d):
+        if cur_d and ue_helpers.is_dir_accessible_fast(cur_d, timeout_sec=0.5):
             valid_exts = ('.jpg', '.jpeg', '.png', '.tif', '.tiff', '.tga', '.exr', '.dpx')
             try:
-                total_imgs = len([f for f in os.listdir(cur_d) if f.lower().endswith(valid_exts)])
+                with os.scandir(cur_d) as it:
+                    total_imgs = sum(1 for entry in it if entry.is_file() and entry.name.lower().endswith(valid_exts))
             except Exception:
                 total_imgs = 0
         if total_imgs > 2:
@@ -3094,7 +3227,6 @@ def show_image_plate_distance_dialog():
         selected_ver_holder["ver"] = ver_raw
         _set_ver_button_label(ver_lbl)
         cur_shot_raw_var.set(ver_dir)
-        _populate_frame_preset_menu()
         if shot_key_hint:
             cfg = pipe.load_config()
             cfg.setdefault("shot_raw_version_map", {})[shot_key_hint] = ver_raw
@@ -3273,8 +3405,6 @@ def show_image_plate_distance_dialog():
                 _set_ver_button_label("未检测到版本")
                 badge_ver.config(text="● 未找到对应版本", fg=C_ACCENT_AMBER)
 
-        _populate_frame_preset_menu()
-
     def _refresh_shot_and_versions(preferred_ver="", manual_override_shot=False, explicit_ep="", explicit_shot="", force_rescan=False):
         nonlocal ep_hint, shot_hint, shot_key_hint
         if getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False) or getattr(sys, "_LL_IS_EXECUTING_ACTION", False):
@@ -3337,8 +3467,6 @@ def show_image_plate_distance_dialog():
                     C_ACCENT_CYAN, "● READY", C_ACCENT_GREEN,
                 )
             last_polled_sig[0] = ("", "", fallback_cm)
-            _populate_frame_preset_menu()
-            _populate_shot_switch_menu()
             return
 
         # 立即更新场景底板距离和下拉，不等待网络盘目录扫描
@@ -3359,7 +3487,6 @@ def show_image_plate_distance_dialog():
         dist_cm_var.set(f"{d_now:.1f}")
         _update_ctx_badges(p_lbl, d_now)
         last_polled_sig[0] = (ep_hint, shot_hint, round(d_now, 1))
-        _populate_shot_switch_menu()
 
         # 后台线程扫描网盘源片版本，主线程 0 冻结
         _raw_scan_token[0] += 1
@@ -3718,17 +3845,50 @@ def show_image_plate_distance_dialog():
 
     def _deferred_initial_sync():
         try:
-            if not win.winfo_exists():
+            if not win.winfo_exists() or py_exe_var.get().strip():
                 return
-            if not py_exe_var.get().strip():
-                found_py = pipe.discover_depth_pro_python()
-                if found_py:
-                    py_exe_var.set(found_py)
-                    env_status_lbl.config(text="● 引擎已就绪 (常驻加速)", fg=C_ACCENT_GREEN)
-                else:
-                    env_status_lbl.config(text="● 可选模块 (未配置时自动使用默认距离)", fg=C_TEXT_MUTED)
+        except Exception:
+            return
+
+        def _bg_discover_py():
+            found_py = pipe.discover_depth_pro_python()
+
+            def _apply_py():
+                try:
+                    if not win.winfo_exists():
+                        return
+                    if found_py:
+                        py_exe_var.set(found_py)
+                        saved_ck = pipe.get_distance_settings().get("depth_pro_checkpoint", "")
+                        if saved_ck and not ckpt_var.get().strip():
+                            ckpt_var.set(saved_ck)
+                        env_status_lbl.config(text="● 引擎已就绪 (常驻加速)", fg=C_ACCENT_GREEN)
+                    else:
+                        env_status_lbl.config(text="● 可选模块 (未配置时自动使用默认距离)", fg=C_TEXT_MUTED)
+                except Exception:
+                    pass
+
+            _defer_tk_action(_apply_py)
+
+        try:
+            threading.Thread(target=_bg_discover_py, daemon=True).start()
         except Exception:
             pass
+
+    def _on_auto_persist_plate_opts(*_args):
+        try:
+            f_off_val = int(frame_off_var.get().strip() or 0)
+        except Exception:
+            f_off_val = 0
+        pipe.save_distance_settings({
+            "mode": mode_var.get(),
+            "ref_frame_offset": f_off_val,
+            "auto_person_seg": bool(auto_seg_var.get()),
+        }, debounce_sec=0.25)
+
+    mode_var.trace_add("write", _on_auto_persist_plate_opts)
+    auto_seg_var.trace_add("write", _on_auto_persist_plate_opts)
+    frame_off_var.trace_add("write", _on_auto_persist_plate_opts)
 
     _defer_tk_action(_deferred_initial_sync)
 
@@ -3965,7 +4125,13 @@ def browse_and_fill_ui_directly(widget_path):
         if txt_status:
             dist_cfg = pipeline.get_distance_settings()
             cur_mode = str(dist_cfg.get("mode", "manual")).lower()
-            dist_tag = "AI自动测距模式" if cur_mode == "auto" else "默认/手动距离(400.0cm)"
+            fallback_d = float(dist_cfg.get("fallback_distance_cm", 400.0))
+            saved_manual = dist_cfg.get("manual_distance_cm")
+            try:
+                disp_cm = float(saved_manual) if (saved_manual is not None and str(saved_manual).strip() != "") else fallback_d
+            except Exception:
+                disp_cm = fallback_d
+            dist_tag = "AI自动测距模式" if cur_mode == "auto" else f"手动/默认距离({disp_cm:.1f}cm)"
             status_str = f"✓ 识别成功: Shot {shot} | 集数: {ep} | 实拍: {raw_len}帧 ({start_f}~{end_f}) | 底板: {dist_tag}"
             txt_status.set_editor_property("text", unreal.Text(status_str))
 

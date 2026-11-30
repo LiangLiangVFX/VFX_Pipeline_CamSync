@@ -560,7 +560,7 @@ def deactivate_panel(panel_key):
 def _resolve_safe_initial_dir(candidate_dir=""):
     state = get_runtime_state()
     for d in (candidate_dir, state.last_dialog_dir):
-        if d and is_dir_accessible_fast(d, timeout_sec=0.4):
+        if d and is_dir_accessible_fast(d, timeout_sec=0.8):
             return os.path.normpath(d)
     return ""
 
