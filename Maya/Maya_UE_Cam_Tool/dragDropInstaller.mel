@@ -7,26 +7,26 @@
 global proc dragDropInstaller() {
     global string $gShelfTopLevel;
 
-    // 1. 获取源目录
+    // 1. 获取源目录（兼容英文/中文 Maya 界面前缀及含盘符 Windows 路径）
     string $whatIs = `whatIs dragDropInstaller`;
-    string $fullPath = `substring $whatIs 25 (size($whatIs))`;
-    string $installerDir = `substring $fullPath 1 (size($fullPath) - size("dragDropInstaller.mel"))`;
-    string $sourcePy =$installerDir + "LiangLiangCamExporter.py";
-    string $sourceIcon =$installerDir + "icon.png";
-    string $sourceModel =$installerDir + "SM_Pose.fbx";
+    string $fullPath = `substitute "^[^:：]+[:：] *" $whatIs ""`;
+    string $installerDir = `dirname $fullPath` + "/";
+    string $sourcePy = $installerDir + "LiangLiangCamExporter.py";
+    string $sourceIcon = $installerDir + "icon.png";
+    string $sourceModel = $installerDir + "SM_Pose.fbx";
 
     // 2. 获取 Maya 脚本配置路径
     string $userScriptDir = `internalVar -userScriptDir`;
     string $userPrefDir = `internalVar -userPrefDir`;
-    string $userIconDir =$userPrefDir + "icons/";
+    string $userIconDir = $userPrefDir + "icons/";
 
-    string $targetPy =$userScriptDir + "LiangLiangCamExporter.py";
-    string $targetIcon =$userIconDir + "LiangLiangCam_icon.png";
-    string $targetModel =$userScriptDir + "SM_Pose.fbx";
+    string $targetPy = $userScriptDir + "LiangLiangCamExporter.py";
+    string $targetIcon = $userIconDir + "LiangLiangCam_icon.png";
+    string $targetModel = $userScriptDir + "SM_Pose.fbx";
 
     // 3. 部署 Python 主功能代码
     if (`file -q -ex $sourcePy`) {
-        sysFile -copy $targetPy$sourcePy;
+        sysFile -copy $targetPy $sourcePy;
     } else {
         error ("Deployment Error: Missing core file: " + $sourcePy);
         return;
@@ -35,13 +35,13 @@ global proc dragDropInstaller() {
     // 4. 部署图标
     string $buttonIcon = "Camera.png";
     if (`file -q -ex $sourceIcon`) {
-        sysFile -copy $targetIcon$sourceIcon;
+        sysFile -copy $targetIcon $sourceIcon;
         $buttonIcon = "LiangLiangCam_icon.png";
     }
 
     // 5. 部署参考模型
     if (`file -q -ex $sourceModel`) {
-        sysFile -copy $targetModel$sourceModel;
+        sysFile -copy $targetModel $sourceModel;
     }
 
     // 6. 注册至专属 Shelf: LiangLiangArtist
@@ -49,7 +49,7 @@ global proc dragDropInstaller() {
     if (`tabLayout -exists $gShelfTopLevel`) {
         string $shelves[] = `tabLayout -q -childArray $gShelfTopLevel`;
         int $exists = 0;
-        for ($s in$shelves) {
+        for ($s in $shelves) {
             if ($s == $targetShelfName) {$exists = 1;
                 break;
             }
@@ -59,10 +59,10 @@ global proc dragDropInstaller() {
             addNewShelfTab $targetShelfName;
         }
 
-        tabLayout -e -selectTab $targetShelfName$gShelfTopLevel;
+        tabLayout -e -selectTab $targetShelfName $gShelfTopLevel;
 
         string $buttons[] = `shelfLayout -q -childArray $targetShelfName`;
-        for ($b in$buttons) {
+        for ($b in $buttons) {
             if (`shelfButton -exists $b`) {
                 string $label = `shelfButton -q -label $b`;
                 if ($label == "UE_Cam") {
