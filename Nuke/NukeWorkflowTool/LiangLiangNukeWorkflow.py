@@ -14,21 +14,31 @@ Contact: liangliangvfx@gmail.com
 
 import os
 import re
+import time
+import importlib
 import threading
 import subprocess
 import nuke
+
+try:
+    import nukescripts
+except ImportError:
+    nukescripts = None
+
+_SCRIPT_LOAD_CHECK_LOCK = threading.Lock()
+_SCRIPT_LOAD_CHECK_SEQ = 0
+_VERSION_DIALOG_OPEN = False
 
 
 class LiangLiangNukePipeline(object):
     def __init__(self):
         pass
 
-    def get_current_pipeline_context(self):
-        """解析平台生成的工程信息与目录结构"""
+    def _parse_script_context_silent(self):
+        """静默解析当前打开 .nk 工程的 (ep, shot, workarea_dir, shot_root_dir, script_path)"""
         script_path = nuke.root().name()
         if not script_path or script_path == "Root":
-            nuke.message("⚠️ 请先在 Nuke 中打开平台在 workarea 生成的工程文件！\n例如: ..._ep28_2160_ue_zl_v001.nk")
-            return None, None, None, None
+            return "", "", "", "", ""
 
         norm_path = os.path.normpath(script_path).replace('\\', '/')
         workarea_dir = os.path.dirname(norm_path)
@@ -54,6 +64,14 @@ class LiangLiangNukePipeline(object):
                     break
             check_dir = os.path.dirname(check_dir)
 
+        return ep, shot, workarea_dir, shot_root_dir, script_path
+
+    def get_current_pipeline_context(self):
+        """解析平台生成的工程信息与目录结构"""
+        ep, shot, workarea_dir, shot_root_dir, _ = self._parse_script_context_silent()
+        if not workarea_dir:
+            nuke.message("⚠️ 请先在 Nuke 中打开平台在 workarea 生成的工程文件！\n例如: ..._ep28_2160_ue_zl_v001.nk")
+            return None, None, None, None
         return ep, shot, workarea_dir, shot_root_dir
 
     def _setup_project_root_settings(self, first_frame=None, last_frame=None):
@@ -409,32 +427,1224 @@ class LiangLiangNukePipeline(object):
             pass
         return f"FinalImageMovieRenderQueue_World{keyword.capitalize()}"
 
-    def _scan_exr_sequences(self, render_dir):
-        all_files = os.listdir(render_dir)
-        exr_files = [f for f in all_files if f.lower().endswith(".exr")]
-        if not exr_files:
+    def _scan_exr_sequences(self, render_dir, max_depth=4):
+        """使用 os.scandir 极速递归扫描 render 目录（默认最多 4 层子目录，兼容符号链接）"""
+        if not render_dir or not os.path.isdir(render_dir):
             return {}
         sequences = {}
-        for f in exr_files:
-            m = re.search(r'^(.*?)([._])(\d+)\.exr$', f, re.IGNORECASE)
-            if m:
-                prefix, sep, digits = m.group(1), m.group(2), m.group(3)
-                frame, pad = int(digits), len(digits)
-                if prefix not in sequences:
-                    sequences[prefix] = {"frames": [], "sep": sep, "pad": pad}
-                sequences[prefix]["frames"].append(frame)
+        visited_realdirs = set()
+        stack = [(os.path.normpath(render_dir).replace('\\', '/'), "", 0)]
+
+        while stack:
+            dir_path, rel_sub, depth = stack.pop()
+            try:
+                real_d = os.path.normcase(os.path.realpath(dir_path))
+                if real_d in visited_realdirs:
+                    continue
+                visited_realdirs.add(real_d)
+                with os.scandir(dir_path) as it:
+                    sub_items = []
+                    for entry in it:
+                        name = entry.name
+                        if not name.lower().endswith(".exr"):
+                            if depth < max_depth and not name.startswith("."):
+                                try:
+                                    if entry.is_dir(follow_symlinks=True):
+                                        next_rel = f"{rel_sub}/{name}" if rel_sub else name
+                                        sub_items.append((entry.path.replace('\\', '/'), next_rel, depth + 1))
+                                except Exception:
+                                    pass
+                            continue
+                        try:
+                            if not entry.is_file(follow_symlinks=True):
+                                continue
+                            if entry.stat(follow_symlinks=True).st_size < 64:
+                                continue
+                        except Exception:
+                            continue
+                        m = re.search(r'^(.*?)([._])(\d+)\.exr$', name, re.IGNORECASE)
+                        if m:
+                            prefix, sep, digits = m.group(1), m.group(2), m.group(3)
+                            frame, pad = int(digits), len(digits)
+                            seq_key = f"{rel_sub}/{prefix}" if rel_sub else prefix
+                            if seq_key not in sequences:
+                                sequences[seq_key] = {
+                                    "prefix": prefix,
+                                    "rel_dir": rel_sub,
+                                    "frames": [],
+                                    "sep": sep,
+                                    "pad": pad,
+                                }
+                            sequences[seq_key]["frames"].append(frame)
+                    for sub in reversed(sub_items):
+                        stack.append(sub)
+            except Exception:
+                continue
         return sequences
 
+    def _dir_has_valid_exr_fast(self, render_dir, max_depth=4):
+        """极速探测目录（含子目录与符号链接）是否存在至少 1 个有效 >=64B 的 .exr 文件，命中首帧立即返回"""
+        if not render_dir or not os.path.isdir(render_dir):
+            return False
+        visited_realdirs = set()
+        stack = [(os.path.normpath(render_dir).replace('\\', '/'), 0)]
+        while stack:
+            dir_path, depth = stack.pop()
+            try:
+                real_d = os.path.normcase(os.path.realpath(dir_path))
+                if real_d in visited_realdirs:
+                    continue
+                visited_realdirs.add(real_d)
+                sub_items = []
+                with os.scandir(dir_path) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name.lower().endswith(".exr"):
+                            try:
+                                if entry.is_file(follow_symlinks=True) and entry.stat(follow_symlinks=True).st_size >= 64:
+                                    return True
+                            except Exception:
+                                continue
+                        elif depth < max_depth and not name.startswith("."):
+                            try:
+                                if entry.is_dir(follow_symlinks=True):
+                                    sub_items.append((entry.path.replace('\\', '/'), depth + 1))
+                            except Exception:
+                                pass
+                for sub in reversed(sub_items):
+                    stack.append(sub)
+            except Exception:
+                continue
+        return False
+
+    def _format_exr_seq_path(self, render_dir, seq_key, data):
+        prefix = data.get("prefix") or seq_key
+        rel_dir = data.get("rel_dir", "")
+        base_dir = f"{render_dir}/{rel_dir}" if rel_dir else render_dir
+        return f"{base_dir}/{prefix}{data['sep']}%0{data['pad']}d.exr"
+
     def _clean_layer_name(self, raw_name):
-        n = re.sub(r'^(cam\d+_|ep\d+_|shot\d+_)', '', raw_name, flags=re.IGNORECASE)
+        base_name = str(raw_name or "").split("/")[-1]
+        n = re.sub(r'^(cam\d+_|ep\d+_|shot\d+_)', '', base_name, flags=re.IGNORECASE)
         return re.sub(r'[^a-zA-Z0-9_]', '_', n)
+
+    def _extract_layer_role_token(self, name_str, strip_version=True):
+        """剥离 Read_、epXX_、shotXXXX_、camXXXX_ 及版本号前后缀，提取纯净图层角色标识"""
+        raw = str(name_str or "").strip().split("/")[-1]
+        if raw.lower().startswith("read_"):
+            raw = raw[5:]
+        cleaned = re.sub(r'^(?:ep\d+[_-]|shot\d+[_-]|cam\d+[_-]|sc\d+[_-]|sq\d+[_-])+', '', raw, flags=re.IGNORECASE)
+        cleaned = re.sub(r'[^a-zA-Z0-9_]', '_', cleaned).strip('_').lower()
+        if strip_version:
+            cleaned = re.sub(r'(?:^|_)v\d+(?=_|$)', '', cleaned)
+            cleaned = re.sub(r'_+', '_', cleaned).strip('_')
+        return cleaned
+
+    def _build_layer_aliases(self, raw_name, rel_dir=""):
+        """为节点名或序列前缀生成从精准到宽容的多级匹配别名（兼容子目录与早期版本命名差异）"""
+        aliases = []
+        raw_base = str(raw_name or "").strip().split("/")[-1]
+        short_base = raw_base[5:] if raw_base.lower().startswith("read_") else raw_base
+
+        candidates = [raw_base, short_base]
+        if rel_dir:
+            rel_parts = [p for p in str(rel_dir).replace('\\', '/').split('/') if p and not re.match(r'^v\d+$', p, re.IGNORECASE)]
+            if rel_parts:
+                candidates.append(rel_parts[-1])
+
+        for cand in candidates:
+            if not cand:
+                continue
+            for item in (
+                self._clean_layer_name(cand).lower(),
+                cand.lower(),
+                self._extract_layer_role_token(cand, strip_version=True),
+            ):
+                tok = re.sub(r'_+', '_', str(item or "")).strip('_')
+                if tok and tok not in aliases:
+                    aliases.append(tok)
+
+        # 去纯尾部数字编号别名（例如 Read_sky1 -> sky），仅保留非纯数字结果
+        for base_tok in list(aliases):
+            no_digit = re.sub(r'(?<=[a-z_])\d+$', '', base_tok).strip('_')
+            if no_digit and not no_digit.isdigit() and no_digit not in aliases:
+                aliases.append(no_digit)
+        return aliases
+
+    @staticmethod
+    def _has_light_role_token(seq_key):
+        tokens = [t for t in re.split(r'[._/\-]+', str(seq_key or "").lower()) if t]
+        light_set = {'env', 'key', 'fill', 'sky', 'fog', 'heightfog', 'easyfog', 'emi', 'emission', 'lgt', 'light'}
+        for tok in tokens:
+            stripped = re.sub(r'(?:^cam\d+$|^ep\d+$|^shot\d+$)', '', tok)
+            if tok in light_set or any(tok == lk or re.search(rf'(^|_){re.escape(lk)}($|_|\d)', tok) for lk in light_set):
+                if stripped or tok in light_set:
+                    return True
+        return False
+
+    def _classify_exr_sequences(self, sequences):
+        """将扫描到的 EXR 序列统一分类为 (actor_seq, material_seq, content_layers, is_multi)"""
+        actor_seq, material_seq = None, None
+        unclassified = {}
+        for prefix, data in (sequences or {}).items():
+            p_lower = prefix.lower()
+            if any(k in p_lower for k in ["material", "shd"]) or re.search(r'(^|[._/])mat([._/]|$)', p_lower):
+                material_seq = (prefix, data)
+            elif "actor" in p_lower:
+                actor_seq = (prefix, data)
+            else:
+                unclassified[prefix] = data
+
+        content_layers = {}
+        for prefix, data in unclassified.items():
+            p_lower = prefix.lower()
+            if "id" in p_lower:
+                if not actor_seq:
+                    actor_seq = (prefix, data)
+                elif not material_seq:
+                    material_seq = (prefix, data)
+                else:
+                    content_layers[prefix] = data
+            else:
+                content_layers[prefix] = data
+
+        if len(sequences or {}) == 3 and actor_seq and not material_seq and len(content_layers) == 2:
+            sorted_items = sorted(content_layers.items(), key=lambda x: len(x[0]))
+            material_seq = sorted_items[1]
+            content_layers = {sorted_items[0][0]: sorted_items[0][1]}
+
+        is_multi = (
+            len(content_layers) > 1
+            or (len(content_layers) == 1 and self._has_light_role_token(list(content_layers.keys())[0]))
+        )
+        return actor_seq, material_seq, content_layers, is_multi
+
+    def _extract_version_from_path(self, path_str):
+        """从 UE 渲染/预览路径提取 (ver_str, ver_num, publish_dir)"""
+        norm_p = os.path.normpath(str(path_str or "")).replace('\\', '/') if path_str else ""
+        if not norm_p:
+            return "", 0, ""
+        m = re.search(r'^(.*?[/\\]publish)[/\\](v(\d+))(?:[/\\]|$)', norm_p, re.IGNORECASE)
+        if m:
+            pub_dir = m.group(1).replace('\\', '/')
+            v_num = int(m.group(3))
+            return f"v{v_num:03d}", v_num, pub_dir
+        m2 = re.search(r'^(.*?)[/\\](v(\d+))[/\\](?:render|preview)(?:[/\\]|$)', norm_p, re.IGNORECASE)
+        if m2:
+            pub_dir = m2.group(1).replace('\\', '/')
+            v_num = int(m2.group(3))
+            return f"v{v_num:03d}", v_num, pub_dir
+        return "", 0, ""
+
+    def _collect_ue_comp_nodes(self):
+        """收集画布中属于模块 3 & 模块 4 (UE 预合成与 ID 拆层) 的全部 Read 与 Write 节点"""
+        excluded_reads = {
+            "Read_Plate",
+            "Read_MatAnyone2_Alpha",
+            "Read_MatAnyone2_RGBA",
+            "Read_AI_RVM_Plate",
+            "Read_Exported_PNG",
+        }
+        explicit_ue_reads = {"Read_UE_BG", "Read_Actor_ID", "Read_Material_ID"}
+
+        ue_reads = []
+        seen_names = set()
+        for r_node in nuke.allNodes("Read"):
+            r_name = r_node.name()
+            if r_name in excluded_reads or r_name in seen_names:
+                continue
+            r_low = r_name.lower()
+            f_val = str(r_node['file'].value() or "").replace('\\', '/')
+            _, v_num, pub_dir = self._extract_version_from_path(f_val)
+            is_id_name = any(kw in r_low for kw in ("actor_id", "id_actor", "material_id", "id_material"))
+            is_light_name = any(kw in r_low for kw in ("_ue_", "_sky", "_env", "_key", "_fill", "_fog", "_emi"))
+            if (
+                r_name in explicit_ue_reads
+                or is_id_name
+                or pub_dir
+                or v_num > 0
+                or ((r_node.xpos() >= 700 or is_light_name) and f_val.lower().endswith(".exr"))
+            ):
+                ue_reads.append(r_node)
+                seen_names.add(r_name)
+
+        h_write = nuke.toNode("HorizonWriteNode")
+        if h_write is None:
+            for w_node in nuke.allNodes("Write"):
+                if w_node.name() == "Write_Final_PNG":
+                    continue
+                wf = str(w_node['file'].value() or "").replace('\\', '/')
+                if "horizon" in w_node.knobs() or re.search(r'[/\\]v\d+[/\\]preview[/\\]', wf, re.IGNORECASE):
+                    h_write = w_node
+                    break
+
+        has_backdrop = any(
+            any(kw in str(bd['label'].value() or "") for kw in ("UE 预合成主干区", "分层 AOV 与 Cryptomatte"))
+            for bd in nuke.allNodes("BackdropNode")
+        )
+        has_network = bool(
+            ue_reads
+            or h_write
+            or nuke.toNode("Merge_Comp_Over")
+            or has_backdrop
+        )
+        return {
+            "read_nodes": ue_reads,
+            "write_node": h_write,
+            "has_network": has_network,
+        }
+
+    def _detect_current_ue_version_state(self):
+        """探测当前工程画布中 UE 节点正在使用的版本与路径信息"""
+        comp_info = self._collect_ue_comp_nodes()
+        ver_map = {}
+        pub_dirs = []
+        node_versions = {}
+
+        # 优先仅以画布中 UE Read 节点的路径作为当前版本判断依据，避免其它节点路径残留造成误判
+        targets = list(comp_info["read_nodes"])
+        if not targets and comp_info["write_node"] is not None:
+            targets.append(comp_info["write_node"])
+
+        for node in targets:
+            f_val = str(node['file'].value() or "").replace('\\', '/')
+            v_str, v_num, pub_dir = self._extract_version_from_path(f_val)
+            if v_num > 0:
+                ver_map[v_num] = v_str
+                node_versions[node.name()] = v_str
+            if pub_dir and pub_dir not in pub_dirs:
+                pub_dirs.append(pub_dir)
+
+        sorted_nums = sorted(ver_map.keys())
+        ver_list = [ver_map[n] for n in sorted_nums]
+        if not ver_list:
+            disp_ver = "未知"
+        elif len(ver_list) == 1:
+            disp_ver = ver_list[0]
+        else:
+            disp_ver = f"{ver_list[0]}~{ver_list[-1]} (混用: {', '.join(ver_list)})"
+
+        return {
+            "has_network": comp_info["has_network"],
+            "read_nodes": comp_info["read_nodes"],
+            "write_node": comp_info["write_node"],
+            "versions": ver_list,
+            "min_ver_num": sorted_nums[0] if sorted_nums else 0,
+            "max_ver_num": sorted_nums[-1] if sorted_nums else 0,
+            "display_version": disp_ver,
+            "publish_dir": pub_dirs[0] if pub_dirs else "",
+            "node_versions": node_versions,
+        }
+
+    def _resolve_publish_dir(self, shot_root_dir="", current_state=None):
+        """解析 UE publish 根目录：优先当前镜头 ue/publish，其次从画布现有节点反推"""
+        candidates = []
+        if shot_root_dir:
+            candidates.append(os.path.normpath(os.path.join(shot_root_dir, "ue", "publish")).replace('\\', '/'))
+        if current_state and current_state.get("publish_dir"):
+            candidates.append(current_state["publish_dir"])
+
+        for cand in candidates:
+            if cand and os.path.isdir(cand):
+                return cand
+        return candidates[0] if candidates else ""
+
+    def _ensure_version_scanned(self, ver_info):
+        """按需懒扫描单个版本的 EXR 序列并缓存结果，避免打开弹窗前全版本阻塞扫盘"""
+        if not ver_info:
+            return {}
+        if ver_info.get("_seq_cache") is not None:
+            return ver_info["_seq_cache"]
+
+        sequences = self._scan_exr_sequences(ver_info["render_dir"])
+        all_frames = []
+        for seq_d in sequences.values():
+            all_frames.extend(seq_d.get("frames", []))
+        min_f = min(all_frames) if all_frames else 1
+        max_f = max(all_frames) if all_frames else 1
+        _, _, content_layers, is_multi = self._classify_exr_sequences(sequences)
+
+        ver_info["_seq_cache"] = sequences
+        ver_info["sequences"] = sequences
+        ver_info["layer_count"] = len(sequences)
+        ver_info["content_count"] = len(content_layers)
+        ver_info["is_multi"] = is_multi
+        ver_info["frame_range"] = (min_f, max_f)
+        return sequences
+
+    def _scan_available_ue_versions(self, publish_dir, scan_all_details=False):
+        """
+        极速扫描 ue/publish 下含有效 EXR 的版本目录（按版本号降序，最新有效版本置顶）。
+        默认仅对每个版本首帧早停校验（毫秒级），需要时按需懒扫描具体版本的序列详情。
+        """
+        if not publish_dir or not os.path.isdir(publish_dir):
+            return []
+
+        raw_vers = []
+        try:
+            with os.scandir(publish_dir) as it:
+                for entry in it:
+                    m = re.match(r'^v(\d+)$', entry.name, re.IGNORECASE)
+                    if m and entry.is_dir(follow_symlinks=False):
+                        raw_vers.append((int(m.group(1)), entry.name, entry.path))
+        except Exception:
+            return []
+
+        raw_vers.sort(key=lambda x: x[0], reverse=True)
+
+        valid_versions = []
+        for ver_num, dir_name, full_v in raw_vers:
+            render_dir = os.path.normpath(os.path.join(full_v, "render")).replace('\\', '/')
+            if not self._dir_has_valid_exr_fast(render_dir):
+                continue
+
+            v_entry = {
+                "version": f"v{ver_num:03d}",
+                "dir_name": dir_name,
+                "ver_num": ver_num,
+                "render_dir": render_dir,
+                "_seq_cache": None,
+                "sequences": None,
+                "layer_count": 0,
+                "content_count": 0,
+                "is_multi": False,
+                "frame_range": (1, 1),
+                "is_latest": False,
+            }
+            if scan_all_details:
+                self._ensure_version_scanned(v_entry)
+            valid_versions.append(v_entry)
+
+        if valid_versions:
+            valid_versions[0]["is_latest"] = True
+        return valid_versions
+
+    def _match_existing_reads_to_sequences(self, read_nodes, sequences):
+        """将当前画布 UE Read 节点（含主层/灯光层、Actor ID、Material ID）精准匹配至目标版本序列"""
+        actor_seq, material_seq, content_layers, target_is_multi = self._classify_exr_sequences(sequences)
+        has_single_bg = any(n.name().lower().startswith("read_ue_bg") for n in read_nodes)
+
+        def _is_actor_read(r_name_low, old_low):
+            return "actor" in r_name_low or "actor" in old_low
+
+        def _is_material_read(r_name_low, old_low):
+            return (
+                any(k in r_name_low for k in ("material", "shd"))
+                or any(k in old_low for k in ("material", "shd"))
+                or bool(re.search(r'(^|[._/])mat([._/]|$)', r_name_low))
+                or bool(re.search(r'(^|[._/])mat([._/]|$)', old_low))
+            )
+
+        non_id_reads = []
+        for n in read_nodes:
+            nl = n.name().lower()
+            old_p = str(n['file'].value() or "").replace('\\', '/')
+            fb = os.path.basename(old_p)
+            pm = re.search(r'^(.*?)[._](?:\d+|%\d*d|#+)\.exr$', fb, re.IGNORECASE)
+            op = pm.group(1).lower() if pm else ""
+            if not nl.startswith("read_ue_bg") and not _is_actor_read(nl, op) and not _is_material_read(nl, op):
+                non_id_reads.append(n)
+        cur_is_multi = bool(non_id_reads) and not has_single_bg
+
+        matches = []
+        missing_nodes = []
+        matched_prefixes = set()
+
+        # 为所有 content_layers 建立主索引与多级别名索引（兼容子目录名、去版本标识、去数字尾缀）
+        content_by_alias = {}
+        for seq_key, data in content_layers.items():
+            raw_prefix = data.get("prefix") or seq_key
+            rel_dir = data.get("rel_dir", "")
+            for idx, tok in enumerate(self._build_layer_aliases(raw_prefix, rel_dir=rel_dir)):
+                content_by_alias.setdefault(tok, []).append((idx, seq_key, data))
+
+        pending_content_reads = []
+        for r_node in read_nodes:
+            r_name = r_node.name()
+            r_low = r_name.lower()
+            full_old = str(r_node['file'].value() or "").replace('\\', '/')
+            old_file_base = os.path.basename(full_old)
+            old_parent = os.path.basename(os.path.dirname(full_old))
+            if re.match(r'^(?:render|v\d+)$', old_parent, re.IGNORECASE):
+                old_parent = ""
+            old_prefix_m = re.search(r'^(.*?)[._](?:\d+|%\d*d|#+)\.exr$', old_file_base, re.IGNORECASE)
+            old_prefix = old_prefix_m.group(1) if old_prefix_m else ""
+            old_low = f"{old_parent}/{old_prefix}".lower() if old_parent else old_prefix.lower()
+
+            if _is_actor_read(r_low, old_low):
+                if actor_seq:
+                    matches.append((r_node, actor_seq[0], actor_seq[1]))
+                    matched_prefixes.add(actor_seq[0])
+                else:
+                    missing_nodes.append(r_name)
+                continue
+
+            if _is_material_read(r_low, old_low):
+                if material_seq:
+                    matches.append((r_node, material_seq[0], material_seq[1]))
+                    matched_prefixes.add(material_seq[0])
+                else:
+                    missing_nodes.append(r_name)
+                continue
+
+            if r_low.startswith("read_ue_bg"):
+                # 若目录内非 ID 序列一共仅 1 层（即使层名碰巧含关键字），Read_UE_BG 也直接对接该层
+                if len(content_layers) == 1 and (not target_is_multi or not cur_is_multi):
+                    p, d = list(content_layers.items())[0]
+                    matches.append((r_node, p, d))
+                    matched_prefixes.add(p)
+                else:
+                    missing_nodes.append(r_name)
+                continue
+
+            # 多层模式优先按精确 -> 去版本/目录别名逐级匹配，避免同一序列被多节点争抢
+            node_aliases = self._build_layer_aliases(r_name)
+            file_aliases = self._build_layer_aliases(old_prefix, rel_dir=old_parent) if (old_prefix or old_parent) else []
+            combined_aliases = []
+            for a in node_aliases + file_aliases:
+                if a not in combined_aliases:
+                    combined_aliases.append(a)
+
+            picked = None
+            for tok in combined_aliases:
+                cands = content_by_alias.get(tok) or []
+                avail = [(rank, sk, dt) for rank, sk, dt in cands if sk not in matched_prefixes]
+                if avail:
+                    avail.sort(key=lambda x: x[0])
+                    picked = (avail[0][1], avail[0][2])
+                    break
+            if picked is None:
+                for tok in combined_aliases:
+                    cands = content_by_alias.get(tok) or []
+                    if cands:
+                        picked = (cands[0][1], cands[0][2])
+                        break
+
+            if picked:
+                matches.append((r_node, picked[0], picked[1]))
+                matched_prefixes.add(picked[0])
+            else:
+                pending_content_reads.append((r_node, combined_aliases))
+
+        # 兜底：若尚有未匹配的内容层节点与未使用的内容层序列，仅在唯一明确关联（如唯1剩余或含专属角色关键词）时配对
+        if pending_content_reads:
+            remaining_seqs = [(sk, dt) for sk, dt in content_layers.items() if sk not in matched_prefixes]
+            role_tokens = ("heightfog", "easyfog", "fog", "sky", "env", "key", "fill", "emission", "emi", "beauty", "main", "bg")
+            still_missing = []
+            for r_node, aliases in pending_content_reads:
+                matched_fb = None
+                if len(pending_content_reads) == 1 and len(remaining_seqs) == 1:
+                    matched_fb = remaining_seqs[0]
+                else:
+                    joined_a = "_".join(aliases)
+                    for rt in role_tokens:
+                        if re.search(rf'(^|_){rt}($|_|\d)', joined_a):
+                            if rt == "fog" and "heightfog" in joined_a:
+                                continue
+                            for sk, dt in remaining_seqs:
+                                sk_tok = f"{dt.get('rel_dir', '')}_{dt.get('prefix', sk)}".lower()
+                                if rt == "fog" and "heightfog" in sk_tok:
+                                    continue
+                                if re.search(rf'(^|[._/\-]){rt}($|[._/\-]|\d)', sk_tok):
+                                    matched_fb = (sk, dt)
+                                    break
+                        if matched_fb:
+                            break
+                if matched_fb:
+                    matches.append((r_node, matched_fb[0], matched_fb[1]))
+                    matched_prefixes.add(matched_fb[0])
+                    remaining_seqs = [(sk, dt) for sk, dt in remaining_seqs if sk not in matched_prefixes]
+                else:
+                    still_missing.append(r_node.name())
+            missing_nodes.extend(still_missing)
+
+        added_layers = [p for p in sequences.keys() if p not in matched_prefixes]
+        mode_changed = (has_single_bg and target_is_multi and len(content_layers) > 1) or (cur_is_multi and not target_is_multi)
+        return {
+            "matches": matches,
+            "added_layers": added_layers,
+            "missing_nodes": missing_nodes,
+            "mode_changed": mode_changed,
+            "target_is_multi": target_is_multi,
+        }
+
+    def update_ue_version_in_place(self, target_render_dir, target_version="", pre_scanned_sequences=None):
+        """只更新画布中匹配到的 UE Read 节点（含主层/灯光层、Actor ID、Material ID）的 file 路径，不改动任何其他节点与参数"""
+        norm_render = os.path.normpath(target_render_dir).replace('\\', '/')
+        sequences = pre_scanned_sequences if pre_scanned_sequences is not None else self._scan_exr_sequences(norm_render)
+        if not sequences:
+            nuke.message(f"目标目录未找到有效的 EXR 序列文件：\n{norm_render}")
+            return False
+
+        comp_info = self._collect_ue_comp_nodes()
+        read_nodes = comp_info["read_nodes"]
+        if not read_nodes:
+            nuke.message("⚠️ 当前工程中未检测到可更新的 UE Read 节点！\n请先执行「UE渲染分层自动预合成与ID拆层」构建网络。")
+            return False
+
+        diff = self._match_existing_reads_to_sequences(read_nodes, sequences)
+        if not diff["matches"]:
+            nuke.message(
+                "⚠️ 当前工程节点与目标版本未能匹配到任何对应 UE 图层，未改动任何节点。\n\n"
+                "若目录图层结构已彻底调整，可单独运行「UE渲染分层自动预合成与ID拆层」。"
+            )
+            return False
+
+        if not target_version:
+            v_str, _, _ = self._extract_version_from_path(norm_render)
+            target_version = v_str or os.path.basename(os.path.dirname(norm_render))
+
+        undo_cls = getattr(nuke, "Undo", None)
+        if undo_cls and hasattr(undo_cls, "begin"):
+            undo_cls.begin(f"Update UE Version ({target_version})")
+
+        updated_names = []
+        try:
+            for r_node, seq_key, data in diff["matches"]:
+                seq_path = self._format_exr_seq_path(norm_render, seq_key, data)
+                r_node['file'].setValue(seq_path)
+                updated_names.append(r_node.name())
+        finally:
+            if undo_cls and hasattr(undo_cls, "end"):
+                undo_cls.end()
+
+        summary_lines = [
+            f"【✅ 已更新 UE {target_version or '目标版本'} Read 路径】",
+            "",
+            f"• 已仅修改 {len(updated_names)} 个 Read 节点的 file 路径: {', '.join(updated_names)}",
+            "• 未更改任何其他节点（Write / Grade / TimeOffset / Cryptomatte 等）及节点其他参数",
+        ]
+        if diff["added_layers"]:
+            summary_lines.append(f"• ℹ️ 提示：目标版本中还包含 {len(diff['added_layers'])} 个未在画布中建立节点的图层 ({', '.join(diff['added_layers'])})，本次未新建节点。")
+        if diff["missing_nodes"]:
+            summary_lines.append(f"• ℹ️ 提示：目标版本未匹配到序列的节点 ({', '.join(diff['missing_nodes'])}) 已保持原样未改动。")
+        summary_lines.append("\n提示：确认效果后请按 Ctrl+S 保存或另存为新版本 .nk 工程。")
+
+        nuke.message("\n".join(summary_lines))
+        return True
+
+    def _analyze_version_dialog_diff(self, current_state, ver_info=None, allow_auto_rebuild=True):
+        """生成结构化、固定紧凑 3 行以内的版本同步说明"""
+        if not ver_info:
+            return {
+                "level": "info",
+                "badge": "ℹ️",
+                "headline": "请选择目标 UE 版本",
+                "detail": "请在上方下拉框中选择 UE 渲染版本",
+            }
+
+        sequences = self._ensure_version_scanned(ver_info)
+        if not sequences:
+            return {
+                "level": "warn",
+                "badge": "⚠️",
+                "headline": f"{ver_info['version']} 无有效 EXR 文件",
+                "detail": "render 目录内暂未找到有效 EXR 序列",
+            }
+
+        f_s, f_e = ver_info["frame_range"]
+        mode_txt = "多层拆分" if ver_info["is_multi"] else "单层"
+        base_head = f"{ver_info['version']} · {mode_txt} · {ver_info['layer_count']}个序列 · {f_s}-{f_e}帧"
+
+        if not current_state or not current_state.get("read_nodes"):
+            return {
+                "level": "ok",
+                "badge": "✅",
+                "headline": base_head,
+                "detail": "将基于该版本序列构建 UE 合成网络",
+            }
+
+        diff = self._match_existing_reads_to_sequences(current_state["read_nodes"], sequences)
+        if not diff["matches"]:
+            return {
+                "level": "warn",
+                "badge": "⚠️",
+                "headline": base_head,
+                "detail": "未匹配到画布中同名 Read 层，不会改动节点",
+            }
+
+        extra_parts = []
+        if diff["added_layers"]:
+            added_preview = ",".join(diff["added_layers"][:2]) + (f"等{len(diff['added_layers'])}项" if len(diff["added_layers"]) > 2 else "")
+            extra_parts.append(f"额外层:{added_preview}")
+        if diff["missing_nodes"]:
+            miss_preview = ",".join(diff["missing_nodes"][:2]) + (f"等{len(diff['missing_nodes'])}项" if len(diff["missing_nodes"]) > 2 else "")
+            extra_parts.append(f"未匹配:{miss_preview}")
+
+        if diff["mode_changed"]:
+            if allow_auto_rebuild:
+                return {
+                    "level": "warn",
+                    "badge": "⚠️",
+                    "headline": base_head,
+                    "detail": "单层/多层结构变化，确定后将自动重建\n画布原节点与参数将被新网络替换",
+                }
+            lines = [f"结构有差异，仅改匹配 {len(diff['matches'])} 个 Read 的 file 路径"]
+            lines.append("；".join(extra_parts) if extra_parts else "画布上其他节点及参数均保持不变")
+            return {
+                "level": "info",
+                "badge": "ℹ️",
+                "headline": base_head,
+                "detail": "\n".join(lines),
+            }
+
+        if extra_parts:
+            lines = [f"仅更新匹配 {len(diff['matches'])} 个 Read 的 file 路径"]
+            lines.append("；".join(extra_parts) + "（保持原样）")
+            return {
+                "level": "info",
+                "badge": "ℹ️",
+                "headline": base_head,
+                "detail": "\n".join(lines),
+            }
+
+        return {
+            "level": "ok",
+            "badge": "✅",
+            "headline": base_head,
+            "detail": f"仅更新 {len(diff['matches'])} 个 Read(含ID层)的 file 路径\n画布上其他节点与参数均保持不变",
+        }
+
+    def _build_version_dialog_diff_summary(self, current_state, ver_info=None, allow_auto_rebuild=True):
+        """生成弹窗中实时反馈的版本结构兼容性说明（纯文本汇总）"""
+        info = self._analyze_version_dialog_diff(
+            current_state,
+            ver_info=ver_info,
+            allow_auto_rebuild=allow_auto_rebuild
+        )
+        return f"{info['badge']} {info['headline']}\n{info['detail']}"
+
+    @staticmethod
+    def _wrap_text_for_nuke_knob(text, max_units=44, min_lines=1):
+        """将文本按显示宽度折行，防止 Nuke PythonPanel Text_Knob 超宽截断或切换文本时高度不足被遮挡"""
+        plain = re.sub(r"<[^>]+>", "", str(text or ""))
+        out_lines = []
+        for raw_line in plain.splitlines():
+            if not raw_line.strip():
+                continue
+            buf = []
+            units = 0
+            for ch in raw_line:
+                w = 2 if ord(ch) > 127 else 1
+                if units + w > max_units and buf:
+                    out_lines.append("".join(buf))
+                    buf = [ch]
+                    units = w
+                else:
+                    buf.append(ch)
+                    units += w
+            if buf:
+                out_lines.append("".join(buf))
+        while len(out_lines) < min_lines:
+            out_lines.append(" ")
+        return "\n".join(out_lines)
+
+    @staticmethod
+    def _import_qt_modules():
+        """安全探测当前 Nuke GUI 环境的 PySide6 / PySide2 模块"""
+        for pkg in ("PySide6", "PySide2"):
+            try:
+                qt_core = importlib.import_module(f"{pkg}.QtCore")
+                qt_widgets = importlib.import_module(f"{pkg}.QtWidgets")
+                return qt_core, qt_widgets
+            except Exception:
+                continue
+        return None, None
+
+    @staticmethod
+    def _qt_enum(ns, group_name, attr_name, default=0):
+        if hasattr(ns, attr_name):
+            return getattr(ns, attr_name)
+        grp = getattr(ns, group_name, None)
+        if grp is not None and hasattr(grp, attr_name):
+            return getattr(grp, attr_name)
+        return default
+
+    def _prompt_ue_version_qt(
+        self,
+        title,
+        shot,
+        current_state,
+        valid_versions,
+        show_rebuild_checkbox=False,
+        default_rebuild=False,
+        header_note="",
+        allow_auto_rebuild=True
+    ):
+        """克制精致的暗色工业风 Qt 弹窗：无多余套框、版本演进指标栏、左侧高光竖条与自动高度适配"""
+        QtCore, QtWidgets = self._import_qt_modules()
+        if QtCore is None or QtWidgets is None:
+            return None, False
+
+        app = QtWidgets.QApplication.instance() if hasattr(QtWidgets, "QApplication") else None
+        if app is None:
+            return None, False
+
+        ver_labels = []
+        ver_by_label = {}
+        for idx, v_info in enumerate(valid_versions):
+            lbl = f"{v_info['version']}  ·  最新" if idx == 0 else v_info["version"]
+            ver_labels.append(lbl)
+            ver_by_label[lbl] = v_info
+
+        cur_ver_disp = current_state.get("display_version", "未知") if current_state else "无"
+        latest_ver_disp = valid_versions[0]["version"] if valid_versions else "无"
+        has_net = bool(current_state and current_state.get("has_network"))
+
+        parent = app.activeWindow() if hasattr(app, "activeWindow") else None
+        dlg = QtWidgets.QDialog(parent)
+        dlg.setWindowTitle(title)
+        dlg.setMinimumWidth(470)
+        dlg.setMaximumWidth(540)
+        try:
+            help_flag = self._qt_enum(QtCore.Qt, "WindowType", "WindowContextHelpButtonHint", None)
+            if help_flag is not None:
+                dlg.setWindowFlags(dlg.windowFlags() & ~help_flag)
+        except Exception:
+            pass
+
+        dlg.setStyleSheet("""
+            QDialog {
+                background-color: #1e2024;
+                color: #e5e7eb;
+                font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+                font-size: 12px;
+            }
+            QFrame#llMetricsStrip {
+                background-color: #25282e;
+                border: 1px solid #30343d;
+                border-radius: 8px;
+            }
+            QFrame#llVertSep {
+                background-color: #343842;
+                border: none;
+                max-width: 1px;
+                min-width: 1px;
+            }
+            QFrame#llPreviewCard {
+                background-color: #23262c;
+                border: 1px solid #2f333c;
+                border-radius: 8px;
+            }
+            QLabel#llShotBadge {
+                background-color: #28323e;
+                color: #7dd3fc;
+                border: 1px solid #364659;
+                border-radius: 10px;
+                padding: 2px 10px;
+                font-size: 11px;
+                font-weight: bold;
+            }
+            QComboBox {
+                background-color: #2a2e36;
+                color: #f8fafc;
+                border: 1px solid #3e4451;
+                border-radius: 7px;
+                padding: 6px 12px;
+                min-height: 24px;
+                font-size: 13px;
+                font-weight: bold;
+            }
+            QComboBox:hover, QComboBox:focus {
+                border-color: #4ec9b0;
+                background-color: #2f343d;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #262930;
+                color: #f1f5f9;
+                selection-background-color: #2b6cb0;
+                selection-color: #ffffff;
+                border: 1px solid #3e4451;
+                outline: 0;
+                padding: 4px;
+            }
+            QCheckBox {
+                color: #cbd5e1;
+                spacing: 8px;
+            }
+            QPushButton {
+                background-color: #2b2f37;
+                color: #cbd5e1;
+                border: 1px solid #3a3f4a;
+                border-radius: 7px;
+                padding: 7px 18px;
+                font-size: 12px;
+                min-width: 78px;
+            }
+            QPushButton:hover {
+                background-color: #343943;
+                color: #f8fafc;
+            }
+            QPushButton#llPrimaryBtn {
+                background-color: #2b6cb0;
+                color: #ffffff;
+                border: 1px solid #3b82f6;
+                font-weight: bold;
+                padding: 7px 22px;
+            }
+            QPushButton#llPrimaryBtn:hover {
+                background-color: #357abd;
+            }
+        """)
+
+        root_lay = QtWidgets.QVBoxLayout(dlg)
+        root_lay.setContentsMargins(22, 20, 22, 18)
+        root_lay.setSpacing(14)
+        size_min = self._qt_enum(QtWidgets.QLayout, "SizeConstraint", "SetMinimumSize", None) if hasattr(QtWidgets, "QLayout") else None
+        if size_min is not None and hasattr(root_lay, "setSizeConstraint"):
+            try:
+                root_lay.setSizeConstraint(size_min)
+            except Exception:
+                pass
+
+        sp_expanding = self._qt_enum(QtWidgets.QSizePolicy, "Policy", "Expanding", None) if hasattr(QtWidgets, "QSizePolicy") else None
+        sp_minimum = self._qt_enum(QtWidgets.QSizePolicy, "Policy", "Minimum", None) if hasattr(QtWidgets, "QSizePolicy") else None
+        sp_fixed = self._qt_enum(QtWidgets.QSizePolicy, "Policy", "Fixed", None) if hasattr(QtWidgets, "QSizePolicy") else None
+
+        def _setup_wrap_label(lbl_widget, min_w=390):
+            lbl_widget.setWordWrap(True)
+            lbl_widget.setMinimumWidth(min_w)
+            if sp_expanding is not None and sp_minimum is not None:
+                try:
+                    lbl_widget.setSizePolicy(sp_expanding, sp_minimum)
+                except Exception:
+                    pass
+
+        # 1. 顶部无框 Header（任务标题 + Shot 胶囊 + 精简副标）
+        header_box = QtWidgets.QVBoxLayout()
+        header_box.setContentsMargins(0, 0, 0, 2)
+        header_box.setSpacing(5)
+
+        title_row = QtWidgets.QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(10)
+
+        head_title = "发现 UE 新渲染版本" if "发现" in str(title) else ("选择UE渲染版本" if "选择" in str(title) else "更新UE渲染版本")
+        lbl_title = QtWidgets.QLabel(head_title, dlg)
+        lbl_title.setStyleSheet("font-size: 16px; font-weight: bold; color: #f8fafc;")
+        lbl_badge = QtWidgets.QLabel(f"Shot {shot}", dlg)
+        lbl_badge.setObjectName("llShotBadge")
+        if sp_fixed is not None and sp_minimum is not None:
+            try:
+                lbl_badge.setSizePolicy(sp_fixed, sp_fixed)
+            except Exception:
+                pass
+
+        title_row.addWidget(lbl_title)
+        title_row.addWidget(lbl_badge)
+        title_row.addStretch(1)
+        header_box.addLayout(title_row)
+
+        sub_txt = re.sub(r"<[^>]+>", "", str(header_note or "")).strip() or "只更改对应 UE Read 节点的 file 路径，画布其他节点保持不变"
+        lbl_sub = QtWidgets.QLabel(sub_txt, dlg)
+        _setup_wrap_label(lbl_sub, min_w=410)
+        lbl_sub.setStyleSheet("color: #8b94a3; font-size: 11.5px;")
+        header_box.addWidget(lbl_sub)
+        root_lay.addLayout(header_box)
+
+        # 2. 横向版本对比条（当前 -> 目标）
+        metrics_strip = QtWidgets.QFrame(dlg)
+        metrics_strip.setObjectName("llMetricsStrip")
+        metrics_lay = QtWidgets.QHBoxLayout(metrics_strip)
+        metrics_lay.setContentsMargins(16, 11, 16, 11)
+        metrics_lay.setSpacing(14)
+
+        left_col = QtWidgets.QVBoxLayout()
+        left_col.setSpacing(2)
+        lbl_left_cap = QtWidgets.QLabel("当前工程版本" if has_net else "可用版本数", metrics_strip)
+        lbl_left_cap.setStyleSheet("color: #7d8592; font-size: 11px;")
+        lbl_left_val = QtWidgets.QLabel(cur_ver_disp if has_net else f"{len(valid_versions)} 个版本", metrics_strip)
+        lbl_left_val.setStyleSheet("color: #e2e8f0; font-size: 15px; font-weight: bold;")
+        left_col.addWidget(lbl_left_cap)
+        left_col.addWidget(lbl_left_val)
+
+        lbl_arrow = QtWidgets.QLabel("→", metrics_strip)
+        lbl_arrow.setStyleSheet("color: #4ec9b0; font-size: 16px; font-weight: bold;")
+        if sp_fixed is not None:
+            try:
+                lbl_arrow.setSizePolicy(sp_fixed, sp_fixed)
+            except Exception:
+                pass
+
+        right_col = QtWidgets.QVBoxLayout()
+        right_col.setSpacing(2)
+        lbl_right_cap = QtWidgets.QLabel("将切换至版本" if has_net else "目标构建版本", metrics_strip)
+        lbl_right_cap.setStyleSheet("color: #7d8592; font-size: 11px;")
+        lbl_right_val = QtWidgets.QLabel(latest_ver_disp, metrics_strip)
+        lbl_right_val.setStyleSheet("color: #4ec9b0; font-size: 15px; font-weight: bold;")
+        right_col.addWidget(lbl_right_cap)
+        right_col.addWidget(lbl_right_val)
+
+        vert_sep = QtWidgets.QFrame(metrics_strip)
+        vert_sep.setObjectName("llVertSep")
+        if sp_fixed is not None and sp_expanding is not None:
+            try:
+                vert_sep.setSizePolicy(sp_fixed, sp_expanding)
+            except Exception:
+                pass
+        latest_col = QtWidgets.QVBoxLayout()
+        latest_col.setSpacing(2)
+        lbl_lat_cap = QtWidgets.QLabel("最新有效", metrics_strip)
+        lbl_lat_cap.setStyleSheet("color: #7d8592; font-size: 11px;")
+        lbl_lat_val = QtWidgets.QLabel(latest_ver_disp, metrics_strip)
+        lbl_lat_val.setStyleSheet("color: #cbd5e1; font-size: 14px; font-weight: bold;")
+        latest_col.addWidget(lbl_lat_cap)
+        latest_col.addWidget(lbl_lat_val)
+
+        metrics_lay.addLayout(left_col, 1)
+        metrics_lay.addWidget(lbl_arrow)
+        metrics_lay.addLayout(right_col, 1)
+        metrics_lay.addWidget(vert_sep)
+        metrics_lay.addLayout(latest_col, 1)
+        root_lay.addWidget(metrics_strip)
+
+        # 3. 目标版本下拉选择区
+        select_box = QtWidgets.QVBoxLayout()
+        select_box.setContentsMargins(0, 0, 0, 0)
+        select_box.setSpacing(7)
+
+        lbl_sel = QtWidgets.QLabel("选择 UE 渲染版本", dlg)
+        lbl_sel.setStyleSheet("color: #cbd5e1; font-size: 12px; font-weight: bold;")
+        select_box.addWidget(lbl_sel)
+
+        combo_ver = QtWidgets.QComboBox(dlg)
+        for lbl in ver_labels:
+            combo_ver.addItem(lbl)
+        combo_ver.setCurrentIndex(0)
+        select_box.addWidget(combo_ver)
+
+        chk_rebuild = None
+        if show_rebuild_checkbox:
+            chk_rebuild = QtWidgets.QCheckBox("强制清空重连节点（不勾选则仅无损更新）", dlg)
+            chk_rebuild.setChecked(bool(default_rebuild))
+            select_box.addWidget(chk_rebuild)
+
+        root_lay.addLayout(select_box)
+
+        # 4. 左侧状态高光竖条的预览卡片
+        preview_card = QtWidgets.QFrame(dlg)
+        preview_card.setObjectName("llPreviewCard")
+        preview_outer = QtWidgets.QHBoxLayout(preview_card)
+        preview_outer.setContentsMargins(12, 11, 14, 11)
+        preview_outer.setSpacing(12)
+
+        accent_bar = QtWidgets.QFrame(preview_card)
+        if hasattr(accent_bar, "setFixedWidth"):
+            accent_bar.setFixedWidth(4)
+        if sp_fixed is not None and sp_expanding is not None:
+            try:
+                accent_bar.setSizePolicy(sp_fixed, sp_expanding)
+            except Exception:
+                pass
+        accent_bar.setStyleSheet("background-color: #34d399; border-radius: 2px;")
+
+        preview_text_col = QtWidgets.QVBoxLayout()
+        preview_text_col.setContentsMargins(0, 0, 0, 0)
+        preview_text_col.setSpacing(4)
+
+        lbl_diff_head = QtWidgets.QLabel(preview_card)
+        _setup_wrap_label(lbl_diff_head, min_w=380)
+        lbl_diff_head.setStyleSheet("font-size: 12.5px; font-weight: bold; color: #f1f5f9;")
+
+        lbl_diff_body = QtWidgets.QLabel(preview_card)
+        _setup_wrap_label(lbl_diff_body, min_w=380)
+        lbl_diff_body.setStyleSheet("font-size: 11.5px; color: #9ca3af;")
+
+        preview_text_col.addWidget(lbl_diff_head)
+        preview_text_col.addWidget(lbl_diff_body)
+        preview_outer.addWidget(accent_bar)
+        preview_outer.addLayout(preview_text_col, 1)
+        root_lay.addWidget(preview_card)
+
+        # 5. 底部按钮行
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.setContentsMargins(0, 4, 0, 0)
+        btn_row.setSpacing(10)
+
+        lbl_tip = QtWidgets.QLabel("支持 Ctrl+Z 撤销", dlg)
+        lbl_tip.setStyleSheet("color: #6b7280; font-size: 11px;")
+        btn_cancel = QtWidgets.QPushButton("取消", dlg)
+        btn_ok = QtWidgets.QPushButton("确定更新", dlg)
+        btn_ok.setObjectName("llPrimaryBtn")
+        btn_ok.setDefault(True)
+
+        btn_row.addWidget(lbl_tip)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_ok)
+        root_lay.addLayout(btn_row)
+
+        accent_palette = {
+            "ok": ("#34d399", "#22272a"),
+            "info": ("#60a5fa", "#22262e"),
+            "warn": ("#f59e0b", "#2a251f"),
+        }
+
+        def _refresh_preview(_idx=0):
+            cur_lbl = ver_labels[_idx] if isinstance(_idx, int) and 0 <= _idx < len(ver_labels) else str(combo_ver.currentText())
+            v_obj = ver_by_label.get(cur_lbl)
+            if v_obj:
+                lbl_right_val.setText(v_obj["version"])
+            info = self._analyze_version_dialog_diff(
+                current_state,
+                v_obj,
+                allow_auto_rebuild=allow_auto_rebuild
+            )
+            bar_col, card_bg = accent_palette.get(info["level"], ("#60a5fa", "#22262e"))
+            accent_bar.setStyleSheet(f"background-color: {bar_col}; border-radius: 2px;")
+            preview_card.setStyleSheet(
+                f"QFrame#llPreviewCard {{ background-color: {card_bg}; border: 1px solid #30343d; border-radius: 8px; }}"
+            )
+            lbl_diff_head.setText(info["headline"])
+            lbl_diff_body.setText(info["detail"])
+            lbl_diff_head.adjustSize()
+            lbl_diff_body.adjustSize()
+            preview_card.adjustSize()
+            dlg.adjustSize()
+
+        combo_ver.currentIndexChanged.connect(_refresh_preview)
+        btn_ok.clicked.connect(dlg.accept)
+        btn_cancel.clicked.connect(dlg.reject)
+
+        _refresh_preview(0)
+        exec_fn = getattr(dlg, "exec", None) or getattr(dlg, "exec_", None)
+        if exec_fn is None:
+            return None, False
+
+        if not exec_fn():
+            return None, True
+
+        chosen_lbl = str(combo_ver.currentText())
+        force_rebuild = bool(chk_rebuild.isChecked()) if chk_rebuild is not None else bool(default_rebuild)
+        return (force_rebuild, ver_by_label.get(chosen_lbl)), True
+
+    def _prompt_ue_version_selection(
+        self,
+        title,
+        shot,
+        current_state,
+        valid_versions,
+        show_rebuild_checkbox=False,
+        default_rebuild=False,
+        header_note="",
+        allow_auto_rebuild=True
+    ):
+        """
+        单级直出 UE 版本选择窗：
+        - 优先使用精致暗色工业风 Qt 原生弹窗（PySide6 / PySide2 自动适配）；
+        - 无 Qt 环境或无 QApplication 时回退至紧凑三行 Nuke PythonPanel / nuke.Panel；
+        - 返回: (force_rebuild_bool, selected_ver_info_or_None) 或 None (取消)
+        """
+        try:
+            qt_res, handled = self._prompt_ue_version_qt(
+                title=title,
+                shot=shot,
+                current_state=current_state,
+                valid_versions=valid_versions,
+                show_rebuild_checkbox=show_rebuild_checkbox,
+                default_rebuild=default_rebuild,
+                header_note=header_note,
+                allow_auto_rebuild=allow_auto_rebuild,
+            )
+            if handled:
+                return qt_res
+        except Exception as qt_exc:
+            print(f"[LiangLiangVFX] Qt 版本选择弹窗初始化失败，已降级至 PythonPanel: {qt_exc}")
+        ver_labels = []
+        ver_by_label = {}
+        for idx, v_info in enumerate(valid_versions):
+            lbl = f"{v_info['version']} (最新)" if idx == 0 else v_info["version"]
+            ver_labels.append(lbl)
+            ver_by_label[lbl] = v_info
+
+        cur_ver_disp = current_state.get("display_version", "未知") if current_state else "无"
+        latest_ver_disp = valid_versions[0]["version"] if valid_versions else "无"
+
+        if nukescripts is not None and hasattr(nukescripts, "PythonPanel"):
+            pipe_self = self
+            has_net = bool(current_state and current_state.get("has_network"))
+            if has_net:
+                status_label = "当前版本"
+                status_val = f"<b>{cur_ver_disp}</b>  |  最新可用: <b><font color='#4ec9b0'>{latest_ver_disp}</font></b>"
+            else:
+                status_label = "可用版本"
+                status_val = f"最新: <b><font color='#4ec9b0'>{latest_ver_disp}</font></b> （共 {len(valid_versions)} 个版本）"
+
+            class _UEVersionSelectPanel(nukescripts.PythonPanel):
+                def __init__(self):
+                    super(_UEVersionSelectPanel, self).__init__(title)
+                    self._ready = False
+                    try:
+                        self.setMinimumSize(460, 195 if not show_rebuild_checkbox else 225)
+                    except Exception:
+                        pass
+
+                    self.k_info = nuke.Text_Knob("ll_info", status_label, status_val)
+                    self.k_ver = nuke.Enumeration_Knob("ll_ver", "UE渲染版本", ver_labels)
+                    self.k_ver.setValue(ver_labels[0])
+
+                    self.addKnob(self.k_info)
+                    self.addKnob(self.k_ver)
+
+                    self.k_rebuild = None
+                    if show_rebuild_checkbox:
+                        self.k_rebuild = nuke.Boolean_Knob("ll_rebuild", "强制清空重连节点（不勾选则无损更新）", bool(default_rebuild))
+                        try:
+                            self.k_rebuild.setFlag(nuke.STARTLINE)
+                        except Exception:
+                            pass
+                        self.addKnob(self.k_rebuild)
+
+                    raw_diff = pipe_self._build_version_dialog_diff_summary(
+                        current_state,
+                        valid_versions[0] if valid_versions else None,
+                        allow_auto_rebuild=allow_auto_rebuild
+                    )
+                    init_diff = pipe_self._wrap_text_for_nuke_knob(raw_diff, max_units=44, min_lines=3)
+                    self.k_diff = nuke.Text_Knob("ll_diff", "更新范围", init_diff)
+                    self.addKnob(self.k_diff)
+                    self._ready = True
+
+                def knobChanged(self, knob):
+                    if not getattr(self, "_ready", False):
+                        return
+                    if knob is self.k_ver:
+                        v_obj = ver_by_label.get(str(self.k_ver.value()))
+                        raw_diff = pipe_self._build_version_dialog_diff_summary(
+                            current_state,
+                            v_obj,
+                            allow_auto_rebuild=allow_auto_rebuild
+                        )
+                        self.k_diff.setValue(pipe_self._wrap_text_for_nuke_knob(raw_diff, max_units=44, min_lines=3))
+
+            panel = _UEVersionSelectPanel()
+            if not panel.showModalDialog():
+                return None
+
+            chosen_ver_lbl = str(panel.k_ver.value())
+            force_rebuild = bool(panel.k_rebuild.value()) if panel.k_rebuild is not None else bool(default_rebuild)
+            return force_rebuild, ver_by_label.get(chosen_ver_lbl)
+
+        # 兜底：无 nukescripts 时用最简 nuke.Panel
+        fallback_items = [v_info["version"] + ("_(最新)" if idx == 0 else "") for idx, v_info in enumerate(valid_versions)]
+        fb_map = dict(zip(fallback_items, valid_versions))
+        p = nuke.Panel(title)
+        p.setWidth(500)
+        p.addEnumerationPulldown("UE渲染版本", " ".join(fallback_items))
+        if show_rebuild_checkbox:
+            p.addBooleanCheckBox("强制清空重建UE节点(否则保留调色无损更新)", bool(default_rebuild))
+        if not p.show():
+            return None
+        chosen_fb = str(p.value("UE渲染版本")).strip()
+        force_rebuild = bool(p.value("强制清空重建UE节点(否则保留调色无损更新)")) if show_rebuild_checkbox else bool(default_rebuild)
+        return force_rebuild, fb_map.get(chosen_fb)
 
     def _build_right_id_network(self, default_render_dir, actor_seq, material_seq, shot, id_start_x=2060):
         actor_col_x = id_start_x + 80
         if actor_seq:
             p, d = actor_seq
             frames = sorted(d["frames"])
-            seq_path = f"{default_render_dir}/{p}{d['sep']}%0{d['pad']}d.exr"
+            seq_path = self._format_exr_seq_path(default_render_dir, p, d)
             r_actor = nuke.createNode("Read", inpanel=False)
             r_actor.setName("Read_Actor_ID")
             r_actor['file'].setValue(seq_path)
@@ -453,7 +1663,7 @@ class LiangLiangNukePipeline(object):
         if material_seq:
             p, d = material_seq
             frames = sorted(d["frames"])
-            seq_path = f"{default_render_dir}/{p}{d['sep']}%0{d['pad']}d.exr"
+            seq_path = self._format_exr_seq_path(default_render_dir, p, d)
             r_mat = nuke.createNode("Read", inpanel=False)
             r_mat.setName("Read_Material_ID")
             r_mat['file'].setValue(seq_path)
@@ -522,14 +1732,229 @@ class LiangLiangNukePipeline(object):
         read_fg.setXYpos(fallback_x, fallback_y)
         return read_fg
 
-    def build_unified_autocomp_network(self):
+    def _apply_version_dialog_result(self, res, current_state, allow_auto_rebuild_on_mode_change=True):
+        """统一执行单级版本弹窗结果：默认原地更新全部层（含 ID/Material），结构变化或勾选重建时重建"""
+        if not res:
+            return False
+        force_rebuild, ver_info = res
+        has_reads = bool(current_state and current_state.get("read_nodes"))
+        if not ver_info:
+            return False
+
+        target_dir = ver_info["render_dir"]
+        target_ver = ver_info["version"]
+        sequences = self._ensure_version_scanned(ver_info)
+
+        if not sequences:
+            nuke.message(f"目标目录未找到有效的 EXR 序列文件：\n{target_dir}")
+            return False
+
+        need_rebuild = bool(force_rebuild) or (not has_reads)
+        if not need_rebuild and allow_auto_rebuild_on_mode_change:
+            diff = self._match_existing_reads_to_sequences(current_state["read_nodes"], sequences)
+            if diff["mode_changed"]:
+                need_rebuild = True
+
+        if not need_rebuild:
+            return self.update_ue_version_in_place(
+                target_dir,
+                target_version=target_ver,
+                pre_scanned_sequences=sequences
+            )
+
+        self.build_unified_autocomp_network(
+            target_version=target_ver,
+            custom_render_dir=target_dir,
+            skip_prompt=True,
+            pre_scanned_sequences=sequences
+        )
+        return True
+
+    def switch_ue_render_version(self):
+        """菜单入口：弹出版本选择窗，仅更改画布中对应 UE Read 节点（含主层/灯光层、Actor ID、Material ID）的 file 路径"""
+        _, shot, _, shot_root_dir, _ = self._parse_script_context_silent()
+        cur_state = self._detect_current_ue_version_state()
+        if not cur_state["read_nodes"]:
+            nuke.message("⚠️ 当前画布未检测到可更新的 UE Read 素材节点。\n\n请先使用「UE渲染分层自动预合成与ID拆层」创建网络。")
+            return
+
+        publish_dir = self._resolve_publish_dir(shot_root_dir=shot_root_dir, current_state=cur_state)
+        if not shot:
+            shot = "当前镜头"
+        valid_versions = self._scan_available_ue_versions(publish_dir) if publish_dir else []
+
+        if not valid_versions:
+            pub_hint = publish_dir or "（未能定位 ue/publish 目录）"
+            nuke.message(
+                f"⚠️ 未在 UE 发布目录检测到包含有效 EXR 的版本：\n{pub_hint}\n\n"
+                f"请确认 UE 端已渲染输出 vXXX/render/*.exr 文件。"
+            )
+            return
+
+        res = self._prompt_ue_version_selection(
+            title=f"Shot {shot} - 更新UE渲染版本",
+            shot=shot,
+            current_state=cur_state,
+            valid_versions=valid_versions,
+            show_rebuild_checkbox=False,
+            default_rebuild=False,
+            header_note="仅更新对应 UE Read 节点（含主层/灯光层、Actor/Material ID）的 file 路径，不改动其他节点。",
+            allow_auto_rebuild=False
+        )
+        self._apply_version_dialog_result(res, cur_state, allow_auto_rebuild_on_mode_change=False)
+
+    def check_ue_version_on_script_load(self):
+        """
+        打开已有 .nk 工程时自动检测 UE 渲染版本：
+        - 非 GUI 模式（批渲染/命令行）静默跳过；
+        - 后台极速扫描磁盘避免阻塞 Nuke 启动；
+        - 若当前已是最新有效版本则完全静默不打扰；
+        - 若发现更新的有效版本，直接弹出单级版本选择窗（默认预选最新版）。
+        """
+        global _SCRIPT_LOAD_CHECK_SEQ
+        if not getattr(nuke, "GUI", False):
+            return
+
+        _, shot, _, shot_root_dir, script_path = self._parse_script_context_silent()
+        if not script_path:
+            return
+        shot = shot or "Shot"
+
+        cur_state = self._detect_current_ue_version_state()
+        if not cur_state["has_network"] or cur_state["min_ver_num"] <= 0:
+            return
+
+        publish_dir = self._resolve_publish_dir(shot_root_dir=shot_root_dir, current_state=cur_state)
+        if not publish_dir or not os.path.isdir(publish_dir):
+            return
+
+        with _SCRIPT_LOAD_CHECK_LOCK:
+            _SCRIPT_LOAD_CHECK_SEQ += 1
+            my_seq = _SCRIPT_LOAD_CHECK_SEQ
+
+        def _bg_scan_and_notify():
+            time.sleep(0.35)
+            with _SCRIPT_LOAD_CHECK_LOCK:
+                if my_seq != _SCRIPT_LOAD_CHECK_SEQ:
+                    return
+            valid_versions = self._scan_available_ue_versions(publish_dir)
+            if not valid_versions:
+                return
+            latest_v = valid_versions[0]
+            # 只有当存在比当前工程引用版本更新的有效版本时才提醒，否则静默不打扰
+            if latest_v["ver_num"] <= cur_state["min_ver_num"]:
+                return
+            # 后台预先完成最新版的序列扫描，主线程弹窗 0 等待秒开
+            self._ensure_version_scanned(latest_v)
+
+            def _ui_prompt():
+                global _VERSION_DIALOG_OPEN
+                with _SCRIPT_LOAD_CHECK_LOCK:
+                    if my_seq != _SCRIPT_LOAD_CHECK_SEQ or _VERSION_DIALOG_OPEN:
+                        return
+                    _VERSION_DIALOG_OPEN = True
+                try:
+                    if not getattr(nuke, "GUI", False) or nuke.root().name() != script_path:
+                        return
+                    live_state = self._detect_current_ue_version_state()
+                    if not live_state["has_network"] or not live_state["read_nodes"]:
+                        return
+                    res = self._prompt_ue_version_selection(
+                        title=f"发现 UE 新渲染版本 ({latest_v['version']}) - Shot {shot}",
+                        shot=shot,
+                        current_state=live_state,
+                        valid_versions=valid_versions,
+                        show_rebuild_checkbox=False,
+                        default_rebuild=False,
+                        header_note=f"检测到 UE 端已输出更新版本 <b>{latest_v['version']}</b>，确认后仅更新对应 UE Read 节点的 file 路径：",
+                        allow_auto_rebuild=False
+                    )
+                    self._apply_version_dialog_result(res, live_state, allow_auto_rebuild_on_mode_change=False)
+                finally:
+                    with _SCRIPT_LOAD_CHECK_LOCK:
+                        _VERSION_DIALOG_OPEN = False
+
+            nuke.executeInMainThread(_ui_prompt)
+
+        th = threading.Thread(target=_bg_scan_and_notify, name="LL_UE_Version_Check", daemon=True)
+        th.start()
+
+    def build_unified_autocomp_network(
+        self,
+        target_version=None,
+        custom_render_dir=None,
+        skip_prompt=False,
+        pre_scanned_sequences=None
+    ):
         ep, shot, workarea_dir, shot_root_dir = self.get_current_pipeline_context()
         if not workarea_dir:
             return
 
-        if nuke.toNode("HorizonWriteNode") or nuke.toNode("Read_UE_BG"):
-            if not nuke.ask("⚠️ 检测到当前工程已存在「UE 预合成」节点！\n\n是否清除旧节点并重新构建？"):
+        cur_state = self._detect_current_ue_version_state()
+        publish_dir = self._resolve_publish_dir(shot_root_dir=shot_root_dir, current_state=cur_state)
+        valid_versions = [] if (custom_render_dir or skip_prompt) else (self._scan_available_ue_versions(publish_dir) if publish_dir else [])
+
+        default_render_dir = ""
+        detected_version = "指定目录"
+        cached_sequences = pre_scanned_sequences
+
+        if custom_render_dir:
+            default_render_dir = os.path.normpath(custom_render_dir).replace('\\', '/')
+            if target_version:
+                detected_version = target_version
+            else:
+                v_str, _, _ = self._extract_version_from_path(default_render_dir)
+                detected_version = v_str or "指定目录"
+        elif target_version:
+            if not valid_versions and publish_dir:
+                valid_versions = self._scan_available_ue_versions(publish_dir)
+            for v_info in valid_versions:
+                if v_info["version"].lower() == str(target_version).strip().lower():
+                    default_render_dir = v_info["render_dir"]
+                    detected_version = v_info["version"]
+                    cached_sequences = self._ensure_version_scanned(v_info)
+                    break
+        elif not skip_prompt:
+            if cur_state["has_network"] and valid_versions:
+                has_reads = bool(cur_state["read_nodes"])
+                res = self._prompt_ue_version_selection(
+                    title=f"Shot {shot} - 更新UE渲染版本",
+                    shot=shot,
+                    current_state=cur_state,
+                    valid_versions=valid_versions,
+                    show_rebuild_checkbox=has_reads,
+                    default_rebuild=not has_reads,
+                    header_note="检测到画布已有 UE 预合成节点，默认将全部图层与 ID/Material 无损更新至所选版本："
+                )
+                self._apply_version_dialog_result(res, cur_state)
                 return
+            elif len(valid_versions) >= 2:
+                res = self._prompt_ue_version_selection(
+                    title=f"Shot {shot} - 选择UE渲染版本",
+                    shot=shot,
+                    current_state=cur_state,
+                    valid_versions=valid_versions,
+                    show_rebuild_checkbox=False,
+                    default_rebuild=True,
+                    header_note="检测到多个可用 UE 渲染版本，默认已预选最新有效版本："
+                )
+                if not res:
+                    return
+                _, ver_info = res
+                if not ver_info:
+                    return
+                default_render_dir = ver_info["render_dir"]
+                detected_version = ver_info["version"]
+                cached_sequences = self._ensure_version_scanned(ver_info)
+            elif len(valid_versions) == 1:
+                default_render_dir = valid_versions[0]["render_dir"]
+                detected_version = valid_versions[0]["version"]
+                cached_sequences = self._ensure_version_scanned(valid_versions[0])
+
+        if cur_state["has_network"]:
+            if not skip_prompt and not valid_versions:
+                if not nuke.ask("⚠️ 检测到当前工程已存在「UE 预合成」节点！\n\n是否清除旧节点并重新构建？"):
+                    return
             for name in ["Read_UE_BG", "TimeOffset_UE_BG", "Grade_UE_BG", "ColorCorrect_UE_BG",
                          "Merge_Comp_Over", "HorizonWriteNode", "Read_Exported_PNG",
                          "Read_Actor_ID", "TimeOffset_Actor_ID", "Cryptomatte_Actor",
@@ -541,42 +1966,33 @@ class LiangLiangNukePipeline(object):
                 n = nuke.toNode(name)
                 if n:
                     nuke.delete(n)
-            # 仅清理 X >= 1300 (模块3和模块4区域) 的动态分层节点，绝不误伤左侧 AI 模块 (X: 680~1240)
+            # 仅清理模块3和模块4区域节点，绝不误伤左侧 AI 模块与实拍模块
             ai_protected = {"Read_MatAnyone2_Alpha", "Shuffle_AI_Alpha", "Grade_AI_Hair",
                             "FilterErode_AI_Edge", "Blur_AI_Edge", "Copy_MatAnyone2_Alpha",
-                            "Premult_MatAnyone2", "Read_AI_RVM_Plate"}
+                            "Premult_MatAnyone2", "Read_AI_RVM_Plate", "Read_Plate", "Write_Final_PNG"}
             for n in nuke.allNodes():
-                if n.name() not in ai_protected and n.xpos() >= 1300:
+                if n.name() not in ai_protected and n.xpos() >= 700:
                     if any(n.name().startswith(p) for p in ["Merge_Plus_", "Merge_Screen_", "Keyer_Fog_", "Grade_", "TimeOffset_", "Read_"]):
                         nuke.delete(n)
             for bd in nuke.allNodes("BackdropNode"):
                 if any(kw in bd['label'].value() for kw in ["UE 预合成主干区", "分层 AOV 与 Cryptomatte"]):
                     nuke.delete(bd)
 
-        default_render_dir = ""
-        detected_version = "最新版"
-        if shot_root_dir:
-            publish_dir = os.path.normpath(os.path.join(shot_root_dir, "ue", "publish")).replace('\\', '/')
-            if os.path.exists(publish_dir):
-                v_dirs = [d for d in os.listdir(publish_dir) if re.match(r'^v\d+$', d, re.IGNORECASE) and os.path.isdir(os.path.join(publish_dir, d))]
-                if v_dirs:
-                    v_dirs.sort(key=lambda x: int(re.search(r'\d+', x).group(0)))
-                    latest_v = v_dirs[-1]
-                    test_render = os.path.normpath(os.path.join(publish_dir, latest_v, "render")).replace('\\', '/')
-                    if os.path.exists(test_render):
-                        default_render_dir = test_render
-                        detected_version = latest_v
-
         if not default_render_dir or not os.path.exists(default_render_dir):
             chosen = nuke.getFilename("选择 UE 渲染输出的 render 文件夹", "", type="dir")
             if not chosen:
                 return
             default_render_dir = os.path.normpath(chosen).replace('\\', '/')
+            v_str, _, _ = self._extract_version_from_path(default_render_dir)
+            if v_str:
+                detected_version = v_str
+            cached_sequences = None
 
         if os.path.isfile(default_render_dir):
             default_render_dir = os.path.dirname(default_render_dir).replace('\\', '/')
+            cached_sequences = None
 
-        sequences = self._scan_exr_sequences(default_render_dir)
+        sequences = cached_sequences if cached_sequences is not None else self._scan_exr_sequences(default_render_dir)
         if not sequences:
             nuke.message("render 目录下未找到任何 EXR 序列文件！\n" + default_render_dir)
             return
@@ -585,37 +2001,7 @@ class LiangLiangNukePipeline(object):
         for n in nuke.allNodes():
             n.setSelected(False)
 
-        actor_seq, material_seq = None, None
-        unclassified = {}
-        for prefix, data in sequences.items():
-            p_lower = prefix.lower()
-            if any(k in p_lower for k in ["material", "shd"]) or re.search(r'(^|[._])mat([._]|$)', p_lower):
-                material_seq = (prefix, data)
-            elif "actor" in p_lower:
-                actor_seq = (prefix, data)
-            else:
-                unclassified[prefix] = data
-
-        content_layers = {}
-        for prefix, data in unclassified.items():
-            p_lower = prefix.lower()
-            if "id" in p_lower:
-                if not actor_seq:
-                    actor_seq = (prefix, data)
-                elif not material_seq:
-                    material_seq = (prefix, data)
-                else:
-                    content_layers[prefix] = data
-            else:
-                content_layers[prefix] = data
-
-        if len(sequences) == 3 and actor_seq and not material_seq and len(content_layers) == 2:
-            sorted_items = sorted(content_layers.items(), key=lambda x: len(x[0]))
-            material_seq = sorted_items[1]
-            content_layers = {sorted_items[0][0]: sorted_items[0][1]}
-
-        light_keywords = ['env', 'key', 'fill', 'sky', 'fog', 'heightfog', 'easyfog', 'emi', 'emission', 'lgt']
-        is_multi = len(content_layers) > 1 or any(k in list(content_layers.keys())[0].lower() for k in light_keywords)
+        actor_seq, material_seq, content_layers, is_multi = self._classify_exr_sequences(sequences)
 
         # 模块 3 位于模块 2 (AI模块 X: 680~1240) 右侧，从 X=1340 开始
         bd_mid_x = 1340
@@ -627,7 +2013,7 @@ class LiangLiangNukePipeline(object):
         if not is_multi:
             prefix, data = list(content_layers.items())[0]
             frames = sorted(data["frames"])
-            seq_path = f"{default_render_dir}/{prefix}{data['sep']}%0{data['pad']}d.exr"
+            seq_path = self._format_exr_seq_path(default_render_dir, prefix, data)
 
             r_bg = nuke.createNode("Read", inpanel=False)
             r_bg.setName("Read_UE_BG")
@@ -727,7 +2113,7 @@ class LiangLiangNukePipeline(object):
             sorted_lights = sorted(content_layers.items(), key=lambda item: _get_layer_rank(item[0]))
             base_prefix, base_data = sorted_lights[0]
             base_frames = sorted(base_data["frames"])
-            base_seq_path = f"{default_render_dir}/{base_prefix}{base_data['sep']}%0{base_data['pad']}d.exr"
+            base_seq_path = self._format_exr_seq_path(default_render_dir, base_prefix, base_data)
             clean_base = self._clean_layer_name(base_prefix)
 
             r_base = nuke.createNode("Read", inpanel=False)
@@ -753,7 +2139,7 @@ class LiangLiangNukePipeline(object):
 
             for prefix, data in sorted_lights[1:]:
                 frames = sorted(data["frames"])
-                seq_path = f"{default_render_dir}/{prefix}{data['sep']}%0{data['pad']}d.exr"
+                seq_path = self._format_exr_seq_path(default_render_dir, prefix, data)
                 clean_name = self._clean_layer_name(prefix)
                 is_fog = "fog" in prefix.lower()
 
@@ -1672,6 +3058,14 @@ def show_prep_menu():
 def show_autocomp_menu():
     pipe = LiangLiangNukePipeline()
     pipe.build_unified_autocomp_network()
+
+def show_switch_ue_version_menu():
+    pipe = LiangLiangNukePipeline()
+    pipe.switch_ue_render_version()
+
+def on_script_load_check_ue_version():
+    pipe = LiangLiangNukePipeline()
+    pipe.check_ue_version_on_script_load()
 
 def show_ai_rvm_menu():
     dispatcher = AIMattingDispatcher()
