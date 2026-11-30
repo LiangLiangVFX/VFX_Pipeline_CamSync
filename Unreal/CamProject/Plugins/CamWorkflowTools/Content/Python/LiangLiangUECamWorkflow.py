@@ -18,22 +18,37 @@ import socket
 import shutil
 import subprocess
 import ctypes
-import unreal
+import threading
 
-CONFIG_FILE_PATH = os.path.normpath(os.path.join(unreal.Paths.project_saved_dir(), "UECamWorkflowConfig.json"))
-TEMP_WORKER_DIR = os.path.normpath(os.path.join(unreal.Paths.project_saved_dir(), "Temp"))
+_CURR_PY_DIR = os.path.dirname(os.path.abspath(__file__))
+if _CURR_PY_DIR not in sys.path:
+    sys.path.insert(0, _CURR_PY_DIR)
+
+try:
+    import unreal  # type: ignore[import-not-found]
+except ImportError:
+    unreal = None  # type: ignore[assignment]
+
+from ll_pipeline import get_runtime_state, log_info, log_warn
+from ll_pipeline import config_store
+from ll_pipeline import ue_helpers
+from ll_pipeline import tk_ui_kit
+
+CONFIG_FILE_PATH = config_store.get_config_file_path()
+_SAVED_DIR_FALLBACK = os.path.dirname(CONFIG_FILE_PATH)
+TEMP_WORKER_DIR = os.path.normpath(os.path.join(_SAVED_DIR_FALLBACK, "Temp"))
 DEPTH_PRO_WORKER_PATH = os.path.join(TEMP_WORKER_DIR, "ll_depth_pro_worker.py")
 DEPTH_PRO_DAEMON_INFO_PATH = os.path.join(TEMP_WORKER_DIR, "ll_depth_pro_daemon.json")
+
+TOOL_VERSION_TAG = "5.15"
 
 _GLOBAL_DIST_WIN = getattr(sys, "_LL_PLATE_DIST_WIN", None)
 _DIST_SLATE_TICK_HANDLE = getattr(sys, "_LL_DIST_SLATE_TICK_HANDLE", None)
 _ASYNC_PLATE_JOBS = []
 _ASYNC_JOB_TICK_HANDLE = None
+_RAW_VERSION_CACHE = {}
 
-DERIVED_SEQ_SUFFIXES = (
-    "_env", "_key", "_sky", "_heightfog", "_expfog", "_fill", "_fog", "_easyfog",
-    "_emiss", "_emi", "_id_actor", "_id_material", "_actor", "_material", "_aov", "_lgt"
-)
+DERIVED_SEQ_SUFFIXES = ue_helpers.DERIVED_SEQ_SUFFIXES
 
 # =============================================================================
 # 独立进程 Depth Pro 推理脚本模板 (支持单次 CLI + 常驻守护进程双模式，FP16 加速)
@@ -340,278 +355,72 @@ if __name__ == "__main__":
 
 
 # =============================================================================
-# 原生暗黑标题栏 + 零白框离屏合成 (DWM Cloak + Alpha 0.0 + 显式单根 Toplevel)
+# 原生暗黑标题栏 + 零白框离屏合成 (统一转发至 ll_pipeline.tk_ui_kit)
 # =============================================================================
 def _get_top_win32_hwnd(tk_win):
-    try:
-        wid = tk_win.winfo_id()
-        parent_hwnd = ctypes.windll.user32.GetParent(wid)
-        return parent_hwnd if parent_hwnd else wid
-    except Exception:
-        return 0
+    return tk_ui_kit.get_top_win32_hwnd(tk_win)
 
 
 def _set_win32_topmost(tk_win, is_topmost=True):
-    """直接通过 Win32 SetWindowPos 切换置顶，避免 tkWinWm.c 的 UpdateWrapper 销毁重建 HWND"""
-    try:
-        hwnd = _get_top_win32_hwnd(tk_win)
-        if hwnd:
-             HWND_TOPMOST = -1
-             HWND_NOTOPMOST = -2
-             ctypes.windll.user32.SetWindowPos(
-                 hwnd, HWND_TOPMOST if is_topmost else HWND_NOTOPMOST,
-                 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010
-             )
-    except Exception:
-        pass
+    return tk_ui_kit.set_win32_topmost(tk_win, is_topmost=is_topmost)
 
 
 def _disable_dwm_window_transitions(tk_win):
-    """关闭 DWM 最小化/恢复时的黑底缩放过渡动画 (属性 3)，恢复即刻完整显示"""
-    try:
-        hwnd = _get_top_win32_hwnd(tk_win)
-        if hwnd:
-            disable_anim = ctypes.c_int(1)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, 3, ctypes.byref(disable_anim), ctypes.sizeof(disable_anim)
-            )
-    except Exception:
-        pass
+    tk_ui_kit.disable_dwm_window_transitions(tk_win)
 
 
 def _set_win32_alpha_fast(tk_win, alpha_byte=255):
-    """纯 Win32 快速设置分层窗口透明度 (0~255)，不经过 Tcl 命令栈"""
-    try:
-        hwnd = _get_top_win32_hwnd(tk_win)
-        if hwnd:
-            ctypes.windll.user32.SetLayeredWindowAttributes(hwnd, 0, int(alpha_byte), 2)
-    except Exception:
-        pass
+    tk_ui_kit.set_win32_alpha_fast(tk_win, alpha_byte=alpha_byte)
 
 
 def _restore_tk_window_smoothly(tk_win):
-    """从任务栏最小化或隐藏恢复时：先在不可见状态同步完成全部子控件重绘与 GDI 刷新，再瞬间显形"""
-    try:
-        if tk_win is None or not tk_win.winfo_exists():
-            return
-        _set_win32_alpha_fast(tk_win, 1)
-        hwnd = _get_top_win32_hwnd(tk_win)
-        if hwnd:
-            # RDW_INVALIDATE(0x1) | RDW_ERASE(0x4) | RDW_ALLCHILDREN(0x80) | RDW_UPDATENOW(0x100) | RDW_FRAME(0x400)
-            ctypes.windll.user32.RedrawWindow(hwnd, None, None, 0x0585)
-        tk_win.update()
-        tk_win.update_idletasks()
-        try:
-            ctypes.windll.gdi32.GdiFlush()
-        except Exception:
-            pass
-        _set_win32_alpha_fast(tk_win, 255)
-        tk_win._ll_was_minimized = False
-    except Exception:
-        _set_win32_alpha_fast(tk_win, 255)
+    tk_ui_kit.restore_tk_window_smoothly(tk_win)
 
 
 def _paint_hwnd_dark_background(tk_win):
-    _disable_dwm_window_transitions(tk_win)
+    tk_ui_kit.disable_dwm_window_transitions(tk_win)
 
 
 def _set_win32_window_cloaked(tk_win, cloaked=True):
-    try:
-        hwnd = _get_top_win32_hwnd(tk_win)
-        if not hwnd:
-            return
-        val = ctypes.c_int(1 if cloaked else 0)
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
-            hwnd, 13, ctypes.byref(val), ctypes.sizeof(val)
-        )
-    except Exception:
-        pass
+    tk_ui_kit.set_win32_window_cloaked(tk_win, cloaked=cloaked)
 
 
 def _keep_tk_image_alive(img_obj):
-    if img_obj is None:
-        return
-    pool = getattr(sys, "_LL_ICON_KEEPALIVE_LIST", None)
-    if pool is None:
-        pool = []
-        sys._LL_ICON_KEEPALIVE_LIST = pool
-    if img_obj not in pool:
-        pool.append(img_obj)
+    tk_ui_kit.keep_tk_image_alive(img_obj)
 
 
 def _enable_windows_dark_titlebar_and_pure_icon(tk_win, set_icon=True):
-    import tkinter as tk
-
-    try:
-        tk_win.update_idletasks()
-        hwnd = _get_top_win32_hwnd(tk_win)
-        if hwnd:
-            dark_val = ctypes.c_int(1)
-            for attr_id in (20, 19):
-                ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                    hwnd, attr_id, ctypes.byref(dark_val), ctypes.sizeof(dark_val)
-                )
-            _disable_dwm_window_transitions(tk_win)
-    except Exception:
-        pass
-
-    if not set_icon:
-        return getattr(sys, "_LL_PLATE_ICON_REF", None)
-
-    cached_icon = getattr(sys, "_LL_PLATE_ICON_REF", None)
-    if cached_icon is not None:
-        try:
-            tk_win.iconphoto(False, cached_icon)
-            return cached_icon
-        except Exception:
-            pass
-
-    curr_dir = os.path.dirname(os.path.abspath(__file__)).replace('\\', '/')
-    plugin_root = os.path.abspath(os.path.join(curr_dir, "../..")).replace('\\', '/')
-    proj_dir = os.path.normpath(unreal.Paths.project_dir()).replace('\\', '/')
-
-    cand_icons = [
-        os.path.normpath(os.path.join(plugin_root, "Resources/icon.png")).replace('\\', '/'),
-        os.path.normpath(os.path.join(proj_dir, "Plugins/CamWorkflowTools/Resources/icon.png")).replace('\\', '/'),
-        os.path.normpath(os.path.join(curr_dir, "icon.png")).replace('\\', '/'),
-        os.path.normpath(os.path.join(plugin_root, "Resources/icon.ico")).replace('\\', '/'),
-    ]
-
-    for icon_p in cand_icons:
-        if icon_p and os.path.exists(icon_p):
-            try:
-                if icon_p.lower().endswith(".ico"):
-                    tk_win.iconbitmap(icon_p)
-                    return None
-                else:
-                    master_r = getattr(sys, "_LL_SHARED_TK_ROOT", None) or tk_win
-                    pure_img = tk.PhotoImage(master=master_r, file=icon_p)
-                    _keep_tk_image_alive(pure_img)
-                    sys._LL_PLATE_ICON_REF = pure_img
-                    tk_win.iconphoto(False, pure_img)
-                    return pure_img
-            except Exception:
-                pass
-    return None
+    return tk_ui_kit.enable_windows_dark_titlebar_and_pure_icon(
+        tk_win, set_icon=set_icon, icon_cache_attr="_LL_PLATE_ICON_REF"
+    )
 
 
 def _defer_tk_action(fn):
-    """将 UI 动作延后至下一帧 Slate Tick 顶层执行，100% 避开 Tkinter 回调栈内 tcl_tstate==NULL 崩溃"""
-    if not callable(fn):
-        return
-    q = getattr(sys, "_LL_DEFERRED_TK_ACTIONS", None)
-    if q is None:
-        q = []
-        sys._LL_DEFERRED_TK_ACTIONS = q
-    q.append(fn)
+    tk_ui_kit.defer_tk_action(fn)
 
 
 def _flush_deferred_tk_actions():
-    q = getattr(sys, "_LL_DEFERRED_TK_ACTIONS", None)
-    if not q:
-        return
-    batch = list(q)
-    q.clear()
-    for fn in batch:
-        try:
-            fn()
-        except Exception as exc:
-            print(f"[CamWorkflow] 延迟 UI 动作提示: {exc}")
+    tk_ui_kit.flush_deferred_tk_actions()
 
 
 def _retire_tk_window_safely(win_obj):
-    """用隐藏+常驻池替代 .destroy()，彻底阻断 tk86t PythonCmdDelete 触发 NULL tstate 闪退"""
-    if win_obj is None:
-        return
-    pool = getattr(sys, "_LL_RETIRED_TK_WINDOWS", None)
-    if pool is None:
-        pool = []
-        sys._LL_RETIRED_TK_WINDOWS = pool
-    try:
-        if win_obj.winfo_exists():
-            try:
-                win_obj.grab_release()
-            except Exception:
-                pass
-            win_obj.withdraw()
-            if win_obj not in pool:
-                pool.append(win_obj)
-    except Exception:
-        pass
+    tk_ui_kit.retire_tk_window_safely(win_obj)
 
 
 def _keep_tk_vars_alive(*vars_or_dicts):
-    """将 StringVar/BooleanVar 放入全局强引用池，禁止循环 GC 在 Tcl 事件中途回收变量"""
-    pool = getattr(sys, "_LL_TK_VAR_KEEPALIVE_POOL", None)
-    if pool is None:
-        pool = []
-        sys._LL_TK_VAR_KEEPALIVE_POOL = pool
-    for item in vars_or_dicts:
-        if item is not None and item not in pool:
-            pool.append(item)
+    tk_ui_kit.keep_tk_vars_alive(*vars_or_dicts)
 
 
 def _install_global_single_tk_root_hook():
-    import tkinter as tk
-    if getattr(sys, "_LL_TK_GC_HOOK_INSTALLED", False):
-        return
-    try:
-        tk.Variable.__del__ = lambda self: None
-        tk.Image.__del__ = lambda self: None
-        # 彻底拦截所有 Widget/Frame (包括 filedialog 内部临时 Frame) 的 destroy 与 deletecommand，
-        # 使 Tcl 永不触发 Tcl_DeleteCommandFromToken -> PythonCmdDelete (_tkinter + 0x2ecd) 闪退！
-        tk.Misc.deletecommand = lambda self, name: None
-        tk.Misc.destroy = lambda self: None
-
-        def _safe_widget_destroy(self):
-            try:
-                if isinstance(self, (tk.Toplevel, tk.Tk)):
-                    _retire_tk_window_safely(self)
-                else:
-                    pool = getattr(sys, "_LL_RETIRED_TK_WINDOWS", None)
-                    if pool is None:
-                        pool = []
-                        sys._LL_RETIRED_TK_WINDOWS = pool
-                    if self not in pool:
-                        pool.append(self)
-            except Exception:
-                pass
-
-        tk.BaseWidget.destroy = _safe_widget_destroy
-        tk.Tk.destroy = _safe_widget_destroy
-        sys._LL_TK_GC_HOOK_INSTALLED = True
-    except Exception:
-        pass
+    tk_ui_kit.install_global_tk_hooks()
 
 
 def _install_render_layer_interop_guard():
-    _install_global_single_tk_root_hook()
+    tk_ui_kit.install_global_tk_hooks()
 
 
 def _acquire_single_tk_master_root():
-    import tkinter as tk
-    _install_global_single_tk_root_hook()
-
-    root = getattr(sys, "_LL_SHARED_TK_ROOT", None)
-    if root is not None:
-        try:
-            if root.winfo_exists():
-                tk._default_root = root
-                return root, False
-        except Exception:
-            pass
-
-    root = tk.Tk()
-    try:
-        root.withdraw()
-        root.geometry("1x1+0+0")
-    except Exception:
-        pass
-
-    tk._default_root = root
-    sys._LL_SHARED_TK_ROOT = root
-    sys._LL_IMMORTAL_TK_ROOT = root
-    return root, False
+    return tk_ui_kit.acquire_shared_tk_root(), False
 
 
 class UECamWorkflowPipeline(object):
@@ -622,21 +431,10 @@ class UECamWorkflowPipeline(object):
     # 0. 配置文件读写与工程 Shot 目录探测
     # =========================================================================
     def load_config(self):
-        try:
-            if os.path.exists(CONFIG_FILE_PATH):
-                with open(CONFIG_FILE_PATH, 'r', encoding='utf-8') as f:
-                    return json.load(f)
-        except Exception:
-            pass
-        return {}
+        return config_store.load_config(tag="CamWorkflow")
 
-    def save_config(self, data):
-        try:
-            os.makedirs(os.path.dirname(CONFIG_FILE_PATH), exist_ok=True)
-            with open(CONFIG_FILE_PATH, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=4)
-        except Exception as e:
-            print(f"[CamWorkflow] 保存配置提示: {e}")
+    def save_config(self, data, debounce_sec=0.0):
+        return config_store.save_config(data, debounce_sec=debounce_sec, tag="CamWorkflow")
 
     def get_distance_settings(self):
         cfg = self.load_config()
@@ -723,50 +521,16 @@ class UECamWorkflowPipeline(object):
     # 1. 元数据解析、真实工程母版序列扫描 (C++ 类索引极速版，耗时 < 2ms)
     # =========================================================================
     def _is_uobject_valid(self, obj):
-        if obj is None:
-            return False
-        try:
-            return bool(unreal.SystemLibrary.is_valid(obj))
-        except Exception:
-            return False
+        return ue_helpers.is_uobject_valid(obj)
 
     def _is_actor_valid(self, act):
-        return self._is_uobject_valid(act)
+        return ue_helpers.is_uobject_valid(act)
 
     def _is_derived_layer_sequence_name(self, seq_short_name):
-        low = str(seq_short_name).strip().lower()
-        if any(low.endswith(sfx) for sfx in DERIVED_SEQ_SUFFIXES):
-            return True
-        if re.search(r'cam\d+_[a-zA-Z]+', low):
-            return True
-        return False
+        return ue_helpers.is_derived_layer_sequence_name(seq_short_name)
 
     def list_all_master_sequences_in_project(self):
-        result_map = {}
-        try:
-            asset_reg = unreal.AssetRegistryHelpers.get_asset_registry()
-            seq_assets = None
-            if hasattr(unreal, "TopLevelAssetPath") and hasattr(asset_reg, "get_assets_by_class"):
-                try:
-                    seq_assets = asset_reg.get_assets_by_class(
-                        unreal.TopLevelAssetPath("/Script/LevelSequence", "LevelSequence")
-                    )
-                except Exception:
-                    seq_assets = None
-            if seq_assets is None:
-                seq_assets = asset_reg.get_all_assets() or []
-
-            for ad in seq_assets:
-                a_name = str(ad.asset_name)
-                pkg_path = str(ad.package_name)
-                if pkg_path.startswith("/Game/") and not self._is_derived_layer_sequence_name(a_name):
-                    result_map[pkg_path] = a_name
-        except Exception:
-            pass
-
-        items = [(name, pkg) for pkg, name in result_map.items()]
-        items.sort(key=lambda x: x[0].lower())
-        return items
+        return ue_helpers.list_all_master_sequences_in_project()
 
     def list_valid_project_master_sequences(self):
         valid_seq_map = {}
@@ -826,28 +590,7 @@ class UECamWorkflowPipeline(object):
         return valid_seq_map
 
     def parse_ep_and_shot_from_seq(self, master_seq):
-        if not self._is_uobject_valid(master_seq):
-            return "EP28", ""
-        seq_name = master_seq.get_name()
-        pkg_path = master_seq.get_path_name()
-
-        ep = "EP28"
-        ep_m = re.search(r'(ep\d+)', pkg_path, re.IGNORECASE)
-        if not ep_m:
-            ep_m = re.search(r'(ep\d+)', seq_name, re.IGNORECASE)
-        if ep_m:
-            ep = ep_m.group(1).upper()
-
-        shot = ""
-        shot_m = re.search(r'cam(\d+)', seq_name, re.IGNORECASE)
-        if shot_m:
-            shot = shot_m.group(1)
-        else:
-            nums = re.findall(r'(\d{3,5})', pkg_path)
-            if nums:
-                shot = nums[-1]
-
-        return ep, shot
+        return ue_helpers.parse_ep_and_shot_from_seq(master_seq, default_ep="EP28", default_shot="")
 
     def parse_metadata_from_path(self, fbx_path):
         if not fbx_path:
@@ -1125,7 +868,7 @@ class UECamWorkflowPipeline(object):
 
         return base_root, subpath, picked_ver
 
-    def scan_raw_plate_versions(self, ep="", shot=""):
+    def scan_raw_plate_versions(self, ep="", shot="", force_rescan=False, ttl_sec=10.0):
         dist_cfg = self.get_distance_settings()
         base_root = str(dist_cfg.get("raw_plate_base_root", "")).strip().replace('\\', '/').rstrip('/')
         subpath = str(dist_cfg.get("raw_plate_subpath", "")).strip().replace('\\', '/').strip('/')
@@ -1135,34 +878,52 @@ class UECamWorkflowPipeline(object):
             if override_raw:
                 base_root, subpath, _ = self.normalize_raw_plate_location(override_raw)
 
-        if not base_root or not os.path.isdir(base_root):
+        if not base_root or not ue_helpers.is_dir_accessible_fast(base_root, timeout_sec=0.8):
             return []
+
+        cache_k = (ep.upper(), str(shot), base_root.lower(), subpath.lower())
+        state = get_runtime_state()
+        now_m = time.monotonic()
+        if not force_rescan:
+            with state.raw_scan_lock:
+                cached = _RAW_VERSION_CACHE.get(cache_k)
+                if cached and (now_m - cached["ts"] <= ttl_sec):
+                    return [dict(x) for x in cached["versions"]]
 
         valid_exts = ('.jpg', '.jpeg', '.png', '.tif', '.tiff', '.tga', '.exr', '.dpx')
 
-        def _dir_has_images(d):
+        def _count_images_in_dir(d):
             if not d or not os.path.isdir(d):
-                return False
+                return 0
+            cnt = 0
             try:
-                return any(fn.lower().endswith(valid_exts) for fn in os.listdir(d))
+                with os.scandir(d) as it:
+                    for entry in it:
+                        if entry.name.lower().endswith(valid_exts) and entry.is_file():
+                            cnt += 1
             except Exception:
-                return False
+                return 0
+            return cnt
 
         def _resolve_leaf_in_version(v_dir):
             if subpath:
                 cand = f"{v_dir}/{subpath}"
-                if _dir_has_images(cand):
-                    return cand
-            if _dir_has_images(v_dir):
-                return v_dir
+                c_cnt = _count_images_in_dir(cand)
+                if c_cnt > 0:
+                    return cand, c_cnt
+            v_cnt = _count_images_in_dir(v_dir)
+            if v_cnt > 0:
+                return v_dir, v_cnt
             try:
                 for entry in sorted(os.listdir(v_dir)):
                     sub_d = f"{v_dir}/{entry}"
-                    if os.path.isdir(sub_d) and _dir_has_images(sub_d):
-                        return sub_d
+                    if os.path.isdir(sub_d):
+                        s_cnt = _count_images_in_dir(sub_d)
+                        if s_cnt > 0:
+                            return sub_d, s_cnt
             except Exception:
                 pass
-            return ""
+            return "", 0
 
         candidate_shot_dirs = []
         if ep and shot:
@@ -1181,27 +942,33 @@ class UECamWorkflowPipeline(object):
             if not os.path.isdir(s_dir):
                 continue
             try:
-                for entry in os.listdir(s_dir):
-                    m = re.match(r'^v(\d+)$', entry, re.IGNORECASE)
-                    v_full = f"{s_dir}/{entry}"
-                    if m and os.path.isdir(v_full):
-                        v_name = entry.lower()
-                        if v_name in seen_vers:
+                with os.scandir(s_dir) as it:
+                    for entry in it:
+                        if not entry.is_dir():
                             continue
-                        leaf_dir = _resolve_leaf_in_version(v_full)
-                        if leaf_dir:
-                            seen_vers.add(v_name)
-                            found_versions.append({
-                                "version": v_name,
-                                "ver_num": int(m.group(1)),
-                                "dir": leaf_dir
-                            })
+                        m = re.match(r'^v(\d+)$', entry.name, re.IGNORECASE)
+                        if m:
+                            v_name = entry.name.lower()
+                            if v_name in seen_vers:
+                                continue
+                            v_full = f"{s_dir}/{entry.name}"
+                            leaf_dir, frame_cnt = _resolve_leaf_in_version(v_full)
+                            if leaf_dir:
+                                seen_vers.add(v_name)
+                                found_versions.append({
+                                    "version": v_name,
+                                    "ver_num": int(m.group(1)),
+                                    "dir": leaf_dir,
+                                    "frame_count": frame_cnt,
+                                })
             except Exception:
                 pass
             if found_versions:
                 break
 
         found_versions.sort(key=lambda x: x["ver_num"], reverse=True)
+        with state.raw_scan_lock:
+            _RAW_VERSION_CACHE[cache_k] = {"ts": time.monotonic(), "versions": [dict(x) for x in found_versions]}
         return found_versions
 
     def auto_infer_raw_plate_root_from_fbx(self, fbx_or_disk_path=""):
@@ -1220,7 +987,7 @@ class UECamWorkflowPipeline(object):
                     return cand
         return ""
 
-    def sync_shot_raw_plate_dir(self, ep, shot, preferred_version=""):
+    def sync_shot_raw_plate_dir(self, ep, shot, preferred_version="", force_rescan=False):
         ep = str(ep or "").strip()
         shot = str(shot or "").strip()
         shot_key = f"{ep}_{shot}".upper() if ep and shot else ""
@@ -1229,7 +996,7 @@ class UECamWorkflowPipeline(object):
         if not preferred_version and shot_key:
             preferred_version = cfg.get("shot_raw_version_map", {}).get(shot_key, "")
 
-        versions = self.scan_raw_plate_versions(ep=ep, shot=shot)
+        versions = self.scan_raw_plate_versions(ep=ep, shot=shot, force_rescan=force_rescan)
         chosen = None
         pref_low = str(preferred_version or "").strip().lower()
         if pref_low:
@@ -1250,14 +1017,15 @@ class UECamWorkflowPipeline(object):
                 used_ver = "custom"
 
         if resolved_dir and shot_key:
-            if "shot_raw_dir_map" not in cfg:
-                cfg["shot_raw_dir_map"] = {}
-            cfg["shot_raw_dir_map"][shot_key] = resolved_dir
-            if used_ver and used_ver != "custom":
-                if "shot_raw_version_map" not in cfg:
-                    cfg["shot_raw_version_map"] = {}
-                cfg["shot_raw_version_map"][shot_key] = used_ver
-            self.save_config(cfg)
+            changed = False
+            if cfg.get("shot_raw_dir_map", {}).get(shot_key) != resolved_dir:
+                cfg.setdefault("shot_raw_dir_map", {})[shot_key] = resolved_dir
+                changed = True
+            if used_ver and used_ver != "custom" and cfg.get("shot_raw_version_map", {}).get(shot_key) != used_ver:
+                cfg.setdefault("shot_raw_version_map", {})[shot_key] = used_ver
+                changed = True
+            if changed:
+                self.save_config(cfg)
 
         return resolved_dir, used_ver, versions
 
@@ -1834,8 +1602,22 @@ class UECamWorkflowPipeline(object):
                     except Exception:
                         pass
 
+            world_cur = unreal.EditorLevelLibrary.get_editor_world()
             target_labels = {f"shot_root_{shot}".lower(), f"imageplate_{shot}".lower(), f"sm_ref_{shot}".lower()}
-            for act in (actor_sub.get_all_level_actors() or []):
+            has_shot_root_already = any(
+                self._is_actor_valid(a) and a.get_actor_label().lower() == f"shot_root_{shot}".lower()
+                for a in actors_to_destroy
+            )
+            plate_cls = unreal.load_class(None, "/Script/ImagePlate.ImagePlate") or getattr(unreal, "ImagePlate", None)
+            cand_acts = []
+            cand_acts.extend(ue_helpers.find_actors_of_class(world_cur, unreal.CineCameraActor))
+            if plate_cls is not None:
+                cand_acts.extend(ue_helpers.find_actors_of_class(world_cur, plate_cls))
+            cand_acts.extend(ue_helpers.find_actors_of_class(world_cur, unreal.StaticMeshActor))
+            if not has_shot_root_already:
+                cand_acts.extend(actor_sub.get_all_level_actors() or [])
+
+            for act in cand_acts:
                 if not self._is_actor_valid(act) or act in actors_to_destroy:
                     continue
                 try:
@@ -1843,7 +1625,7 @@ class UECamWorkflowPipeline(object):
                     folder_low = str(act.get_folder_path()).lower() if hasattr(act, "get_folder_path") else ""
                     if lbl_low in target_labels:
                         actors_to_destroy.append(act)
-                    elif isinstance(act, unreal.CineCameraActor) and str(shot).lower() in lbl_low and "!cam" in folder_low:
+                    elif isinstance(act, unreal.CineCameraActor) and ue_helpers.matches_shot_token(lbl_low, shot) and "!cam" in folder_low:
                         actors_to_destroy.append(act)
                 except Exception:
                     pass
@@ -1903,9 +1685,8 @@ class UECamWorkflowPipeline(object):
 
         if not self._is_actor_valid(imported_cam_actor):
             imported_cam_actor = None
-            actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
-            for act in (actor_sub.get_all_level_actors() or []):
-                if self._is_actor_valid(act) and isinstance(act, unreal.CineCameraActor) and shot in act.get_actor_label():
+            for act in ue_helpers.find_actors_of_class(world, unreal.CineCameraActor):
+                if ue_helpers.matches_shot_token(act.get_actor_label(), shot):
                     imported_cam_actor = act
                     if not imported_cam_binding:
                         imported_cam_binding = level_seq.add_possessable(act)
@@ -2134,19 +1915,18 @@ class UECamWorkflowPipeline(object):
 
         return target_cam, target_plate
 
-    def get_active_shot_context(self):
+    def get_active_shot_context(self, require_open_sequence=False):
         if getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False) or getattr(sys, "_LL_IS_EXECUTING_ACTION", False):
             return "", "", None, None, None
 
         valid_seq_map = self.prune_deleted_ghost_shots_from_config()
 
-        cur_seq = None
-        try:
-            cand_seq = unreal.LevelSequenceEditorBlueprintLibrary.get_current_level_sequence()
-            if self._is_uobject_valid(cand_seq):
-                cur_seq = cand_seq
-        except Exception:
+        cur_seq = ue_helpers.get_open_level_sequence_in_editor()
+        if not self._is_uobject_valid(cur_seq):
             cur_seq = None
+
+        if require_open_sequence and not cur_seq:
+            return "", "", None, None, None
 
         shot_hint = ""
         ep_hint = ""
@@ -2154,23 +1934,24 @@ class UECamWorkflowPipeline(object):
             ep_hint, shot_hint = self.parse_ep_and_shot_from_seq(cur_seq)
 
         cam_act, plate_act = self.find_scene_camera_and_plate(shot_hint)
-        if not shot_hint and self._is_actor_valid(plate_act):
-            try:
-                m_p = re.search(r'imageplate_(\d+)', plate_act.get_actor_label(), re.IGNORECASE)
-                if m_p:
-                    shot_hint = m_p.group(1)
-            except Exception:
-                pass
+        if not cur_seq:
+            if not shot_hint and self._is_actor_valid(plate_act):
+                try:
+                    m_p = re.search(r'imageplate_(\d+)', plate_act.get_actor_label(), re.IGNORECASE)
+                    if m_p:
+                        shot_hint = m_p.group(1)
+                except Exception:
+                    pass
 
-        if not shot_hint and self._is_actor_valid(cam_act):
-            try:
-                folder_low = str(cam_act.get_folder_path()).lower() if hasattr(cam_act, "get_folder_path") else ""
-                if "!cam" in folder_low:
-                    m_c = re.search(r'(\d{3,5})', cam_act.get_actor_label())
-                    if m_c:
-                        shot_hint = m_c.group(1)
-            except Exception:
-                pass
+            if not shot_hint and self._is_actor_valid(cam_act):
+                try:
+                    folder_low = str(cam_act.get_folder_path()).lower() if hasattr(cam_act, "get_folder_path") else ""
+                    if "!cam" in folder_low:
+                        m_c = re.search(r'(\d{3,5})', cam_act.get_actor_label())
+                        if m_c:
+                            shot_hint = m_c.group(1)
+                except Exception:
+                    pass
 
         if shot_hint and not self._is_actor_valid(cam_act) and not self._is_actor_valid(plate_act) and not cur_seq:
             shot_hint = ""
@@ -2185,8 +1966,13 @@ class UECamWorkflowPipeline(object):
 
         return ep_hint, shot_hint, cam_act, plate_act, cur_seq
 
-    def remeasure_and_apply_scene_plate(self, frame_offset=0, preferred_version="", async_callback=None):
-        ep_hint, shot_hint, cam_act, plate_act, cur_seq = self.get_active_shot_context()
+    def remeasure_and_apply_scene_plate(self, frame_offset=0, preferred_version="", async_callback=None, explicit_ep="", explicit_shot=""):
+        ep_hint, shot_hint, cam_act, plate_act, cur_seq = self.get_active_shot_context(require_open_sequence=False)
+        if explicit_shot:
+            shot_hint = str(explicit_shot)
+            if explicit_ep:
+                ep_hint = str(explicit_ep).upper()
+            cam_act, plate_act = self.find_scene_camera_and_plate(shot_hint)
         if not self._is_actor_valid(plate_act):
             return False, "当前关卡中未找到有效的 ImagePlate Actor，请先执行镜头组装！"
 
@@ -2432,40 +2218,16 @@ def sync_measured_distance_to_all_uis(distance_cm, shot_label="", failed_reason=
 # 6. 非阻塞悬浮微调与环境配置面板 (与分层面板 100% 统一的镜头选择与前缀筛选交互)
 # =============================================================================
 def _open_folder_in_windows_explorer(folder_path):
-    clean_p = os.path.normpath(str(folder_path or "").strip())
-    if clean_p and os.path.exists(clean_p):
-        try:
-            if os.name == "nt":
-                subprocess.Popen(["explorer.exe", clean_p])
-            else:
-                os.startfile(clean_p)
-            return True
-        except Exception:
-            try:
-                os.startfile(clean_p)
-                return True
-            except Exception:
-                pass
-    return False
+    return ue_helpers.open_folder_in_explorer(folder_path, tag="CamWorkflow")
 
 
 def _close_active_plate_dropdown_popup():
-    old_pop = getattr(sys, "_LL_PLATE_ACTIVE_DROPDOWN_POPUP", None)
-    sys._LL_PLATE_ACTIVE_DROPDOWN_POPUP = None
-    if old_pop is not None:
-        _retire_tk_window_safely(old_pop)
+    tk_ui_kit.close_active_dropdown_popup()
 
 
 def _cleanup_existing_plate_dialog(destroy_shared_root=False):
-    _close_active_plate_dropdown_popup()
-
-    old_tick = getattr(sys, "_LL_DIST_SLATE_TICK_HANDLE", None)
-    if old_tick is not None:
-        try:
-            unreal.unregister_slate_post_tick_callback(old_tick)
-        except Exception:
-            pass
-        sys._LL_DIST_SLATE_TICK_HANDLE = None
+    tk_ui_kit.close_active_dropdown_popup()
+    tk_ui_kit.deactivate_panel("plate_dist")
 
     old_win = getattr(sys, "_LL_PLATE_DIST_WIN", None)
     if old_win is not None:
@@ -2476,425 +2238,29 @@ def _cleanup_existing_plate_dialog(destroy_shared_root=False):
             sys._LL_PLATE_DIST_WIN = None
 
 
-class _PlateSlateDropdownMenu(object):
-    def __init__(self, root_win, anchor_widget, before_open_cb=None):
-        self.root_win = root_win
-        self.anchor_widget = anchor_widget
-        self.before_open_cb = before_open_cb
-        self._items = []
-
-    def delete(self, start_idx, end_idx=None):
-        self._items.clear()
-
-    def add_command(self, label="", command=None, state="normal"):
-        self._items.append({
-            "type": "command",
-            "label": str(label),
-            "command": command,
-            "state": state
-        })
-
-    def add_separator(self):
-        self._items.append({"type": "separator"})
-
-    def show_popup(self):
-        import tkinter as tk
-
-        existing_pop = getattr(sys, "_LL_PLATE_ACTIVE_DROPDOWN_POPUP", None)
-        if existing_pop is not None:
-            same_anchor = getattr(existing_pop, "_anchor_ref", None) is self.anchor_widget
-            _close_active_plate_dropdown_popup()
-            if same_anchor:
-                return
-
-        if callable(self.before_open_cb):
-            try:
-                self.before_open_cb()
-            except Exception:
-                pass
-
-        if not self._items:
-            return
-
-        C_POP_BG       = "#13161D"
-        C_POP_BORDER   = "#2E3646"
-        C_ITEM_BG      = "#171B24"
-        C_ITEM_HOVER   = "#0A84FF"
-        C_TEXT_NORM    = "#F1F5F9"
-        C_TEXT_DIS     = "#526077"
-        C_SEP_LINE     = "#232A38"
-        C_SB_TROUGH    = "#0D0F14"
-        C_SB_THUMB     = "#323C50"
-        C_SB_THUMB_HOV = "#0A84FF"
-
-        pop = tk.Toplevel(self.root_win, bg=C_POP_BG)
-        pop._anchor_ref = self.anchor_widget
-        sys._LL_PLATE_ACTIVE_DROPDOWN_POPUP = pop
-        pop.withdraw()
-        try:
-            pop.attributes("-alpha", 0.0)
-        except Exception:
-            pass
-        _set_win32_window_cloaked(pop, True)
-        pop.overrideredirect(True)
-        pop.attributes('-topmost', True)
-        pop.configure(bg=C_POP_BG)
-
-        outer = tk.Frame(
-            pop, bg=C_POP_BG,
-            highlightbackground=C_POP_BORDER, highlightcolor=C_POP_BORDER, highlightthickness=1
-        )
-        outer.pack(fill="both", expand=True)
-
-        tk.Frame(outer, bg="#0A84FF", height=2).pack(fill="x")
-
-        max_visible_rows = 11
-        cmd_count = sum(1 for x in self._items if x["type"] == "command")
-        use_scroll = cmd_count > max_visible_rows
-        scroll_fn_ref = [None]
-
-        if use_scroll:
-            list_wrap = tk.Frame(outer, bg=C_POP_BG)
-            list_wrap.pack(fill="both", expand=True, padx=2, pady=2)
-
-            viewport_h = 280
-            cv = tk.Canvas(list_wrap, bg=C_POP_BG, highlightthickness=0, bd=0, height=viewport_h)
-
-            tk.Frame(list_wrap, bg="#1E2430", width=1).pack(side="right", fill="y", padx=(2, 0))
-            sb_cv = tk.Canvas(
-                list_wrap, width=8, height=viewport_h,
-                bg=C_SB_TROUGH, highlightthickness=0, bd=0, cursor="hand2"
-            )
-            sb_cv.pack(side="right", fill="y")
-            cv.pack(side="left", fill="both", expand=True)
-
-            inner = tk.Frame(cv, bg=C_POP_BG)
-            inner_id = cv.create_window((0, 0), window=inner, anchor="nw")
-
-            sb_state = {"top": 0.0, "bottom": 1.0, "hover": False, "dragging": False, "drag_start_y": 0, "drag_start_top": 0.0}
-
-            def _redraw_custom_scrollbar():
-                if not sb_cv.winfo_exists():
-                    return
-                sb_cv.delete("all")
-                h = max(20, sb_cv.winfo_height())
-                w = max(6, sb_cv.winfo_width())
-                t_top = max(0.0, min(1.0, sb_state["top"]))
-                t_bot = max(t_top + 0.05, min(1.0, sb_state["bottom"]))
-
-                y0 = int(t_top * (h - 4)) + 2
-                y1 = max(y0 + 22, int(t_bot * (h - 4)) + 2)
-                if y1 > h - 2:
-                    y1 = h - 2
-                    y0 = max(2, y1 - 22)
-
-                col = C_SB_THUMB_HOV if (sb_state["hover"] or sb_state["dragging"]) else C_SB_THUMB
-                sb_cv.create_rectangle(2, y0 + 1, w - 1, y1 - 1, fill=col, outline="")
-                sb_cv.create_rectangle(3, y0, w - 2, y1, fill=col, outline="")
-
-            def _on_yscroll_set(first, last):
-                sb_state["top"] = float(first)
-                sb_state["bottom"] = float(last)
-                _redraw_custom_scrollbar()
-
-            cv.configure(yscrollcommand=_on_yscroll_set)
-
-            def _on_sb_press(e):
-                h = max(1, sb_cv.winfo_height())
-                click_ratio = float(e.y) / float(h)
-                if sb_state["top"] <= click_ratio <= sb_state["bottom"]:
-                    sb_state["dragging"] = True
-                    sb_state["drag_start_y"] = e.y
-                    sb_state["drag_start_top"] = sb_state["top"]
-                else:
-                    span = sb_state["bottom"] - sb_state["top"]
-                    target_top = max(0.0, min(1.0 - span, click_ratio - span * 0.5))
-                    cv.yview_moveto(target_top)
-                    sb_state["dragging"] = True
-                    sb_state["drag_start_y"] = e.y
-                    sb_state["drag_start_top"] = target_top
-                _redraw_custom_scrollbar()
-
-            def _on_sb_drag(e):
-                if not sb_state["dragging"]:
-                    return
-                h = max(1, sb_cv.winfo_height())
-                delta_ratio = float(e.y - sb_state["drag_start_y"]) / float(h)
-                span = sb_state["bottom"] - sb_state["top"]
-                new_top = max(0.0, min(1.0 - span, sb_state["drag_start_top"] + delta_ratio))
-                cv.yview_moveto(new_top)
-
-            def _on_sb_release(e):
-                sb_state["dragging"] = False
-                _redraw_custom_scrollbar()
-
-            sb_cv.bind("<Enter>", lambda e: (sb_state.update({"hover": True}), _redraw_custom_scrollbar()))
-            sb_cv.bind("<Leave>", lambda e: (sb_state.update({"hover": False}), _redraw_custom_scrollbar()))
-            sb_cv.bind("<ButtonPress-1>", _on_sb_press)
-            sb_cv.bind("<B1-Motion>", _on_sb_drag)
-            sb_cv.bind("<ButtonRelease-1>", _on_sb_release)
-            sb_cv.bind("<Configure>", lambda e: _redraw_custom_scrollbar())
-
-            def _on_inner_cfg(e):
-                cv.configure(scrollregion=cv.bbox("all"))
-                req_w = max(inner.winfo_reqwidth(), self.anchor_widget.winfo_width() - 14)
-                cv.configure(width=req_w)
-                cv.itemconfig(inner_id, width=req_w)
-                _redraw_custom_scrollbar()
-
-            inner.bind("<Configure>", _on_inner_cfg)
-
-            def _do_wheel_scroll(e):
-                try:
-                    step = -1 if e.delta > 0 else 1
-                    cv.yview_scroll(step * 2, "units")
-                except Exception:
-                    pass
-                return "break"
-
-            scroll_fn_ref[0] = _do_wheel_scroll
-            for w_bind in (pop, outer, list_wrap, cv, sb_cv, inner):
-                w_bind.bind("<MouseWheel>", _do_wheel_scroll)
-
-            container = inner
-        else:
-            container = tk.Frame(outer, bg=C_POP_BG, padx=2, pady=2)
-            container.pack(fill="both", expand=True)
-
-        for item in self._items:
-            if item["type"] == "separator":
-                sep = tk.Frame(container, bg=C_SEP_LINE, height=1)
-                sep.pack(fill="x", padx=6, pady=3)
-                if scroll_fn_ref[0]:
-                    sep.bind("<MouseWheel>", scroll_fn_ref[0])
-                continue
-
-            lbl_txt = item["label"]
-            cmd_cb = item["command"]
-            is_disabled = (item.get("state") == "disabled")
-
-            row_f = tk.Frame(
-                container, bg=C_ITEM_BG,
-                padx=10, pady=4,
-                cursor="arrow" if is_disabled else "hand2"
-            )
-            row_f.pack(fill="x", pady=1)
-
-            dot_lbl = tk.Label(
-                row_f, text="›" if not is_disabled else "·",
-                fg="#38BDF8" if not is_disabled else C_TEXT_DIS,
-                bg=C_ITEM_BG, font=("Consolas", 9, "bold"),
-                cursor="arrow" if is_disabled else "hand2"
-            )
-            dot_lbl.pack(side="left", padx=(0, 6))
-
-            txt_lbl = tk.Label(
-                row_f, text=lbl_txt.strip(), anchor="w",
-                fg=C_TEXT_DIS if is_disabled else C_TEXT_NORM,
-                bg=C_ITEM_BG, font=("Microsoft YaHei UI", 9),
-                cursor="arrow" if is_disabled else "hand2"
-            )
-            txt_lbl.pack(side="left", fill="x", expand=True)
-
-            if scroll_fn_ref[0]:
-                for sw in (row_f, dot_lbl, txt_lbl):
-                    sw.bind("<MouseWheel>", scroll_fn_ref[0])
-
-            if not is_disabled:
-                def _make_item_handlers(rf, dl, tl, cb):
-                    def _en(e):
-                        rf.config(bg=C_ITEM_HOVER)
-                        dl.config(bg=C_ITEM_HOVER, fg="#FFFFFF")
-                        tl.config(bg=C_ITEM_HOVER, fg="#FFFFFF")
-
-                    def _lv(e):
-                        rf.config(bg=C_ITEM_BG)
-                        dl.config(bg=C_ITEM_BG, fg="#38BDF8")
-                        tl.config(bg=C_ITEM_BG, fg=C_TEXT_NORM)
-
-                    def _clk(e):
-                        _close_active_plate_dropdown_popup()
-                        if callable(cb):
-                            _defer_tk_action(cb)
-                        return "break"
-
-                    for w in (rf, dl, tl):
-                        w.bind("<Enter>", _en)
-                        w.bind("<Leave>", _lv)
-                        w.bind("<Button-1>", _clk)
-
-                _make_item_handlers(row_f, dot_lbl, txt_lbl, cmd_cb)
-
-        pop.update_idletasks()
-        btn_x = self.anchor_widget.winfo_rootx()
-        btn_y = self.anchor_widget.winfo_rooty()
-        btn_w = self.anchor_widget.winfo_width()
-        btn_h = self.anchor_widget.winfo_height()
-
-        pop_w = max(pop.winfo_reqwidth(), btn_w, 160)
-        pop_h = pop.winfo_reqheight()
-        scr_w = pop.winfo_screenwidth()
-        scr_h = pop.winfo_screenheight()
-
-        pos_x = btn_x
-        if pos_x + pop_w > scr_w - 12:
-            pos_x = max(10, (btn_x + btn_w) - pop_w)
-
-        pos_y = btn_y + btn_h + 2
-        if pos_y + pop_h > scr_h - 40:
-            pos_y = max(10, btn_y - pop_h - 2)
-
-        pop.geometry(f"{pop_w}x{pop_h}+{int(pos_x)}+{int(pos_y)}")
-        pop.deiconify()
-        _paint_hwnd_dark_background(pop)
-        pop.update_idletasks()
-        pop.update()
-        _set_win32_window_cloaked(pop, False)
-        try:
-            pop.attributes("-alpha", 1.0)
-        except Exception:
-            pass
-        pop.lift()
+def _PlateSlateDropdownMenu(root_win, anchor_widget, before_open_cb=None):
+    return tk_ui_kit.SlateDropdownMenu(root_win, anchor_widget, before_open_cb=before_open_cb, viewport_h=280)
 
 
 def _create_plate_slate_dropdown_button(
     parent, text_str, root_win,
     style="secondary", padx=10, pady=3, before_open_cb=None
 ):
-    import tkinter as tk
-
-    if style == "primary":
-        bg_norm      = "#0A84FF"
-        bg_hover     = "#2592FF"
-        fg_norm      = "#FFFFFF"
-        fg_hover     = "#FFFFFF"
-        border_norm  = "#2E9AFE"
-        border_hover = "#7DD3FC"
-        arrow_col    = "#E0F2FE"
-    else:
-        bg_norm      = "#212631"
-        bg_hover     = "#2B3240"
-        fg_norm      = "#E2E8F0"
-        fg_hover     = "#FFFFFF"
-        border_norm  = "#303846"
-        border_hover = "#38BDF8"
-        arrow_col    = "#38BDF8"
-
-    wrap = tk.Frame(
-        parent, bg=bg_norm,
-        highlightbackground=border_norm, highlightcolor=border_hover, highlightthickness=1,
-        padx=padx, pady=pady, cursor="hand2"
+    return tk_ui_kit.create_slate_dropdown_button(
+        parent, text_str, root_win, style=style, padx=padx, pady=pady,
+        before_open_cb=before_open_cb, viewport_h=280, return_label=True,
     )
-    wrap._is_dropdown_trigger = True
-
-    clean_txt = text_str.replace("▾", "").strip()
-    lbl_main = None
-    if clean_txt:
-        lbl_main = tk.Label(
-            wrap, text=clean_txt, fg=fg_norm, bg=bg_norm,
-            font=("Microsoft YaHei UI", 8, "bold" if style == "primary" else "normal"),
-            cursor="hand2"
-        )
-        lbl_main.pack(side="left", padx=(0, 5))
-        lbl_main._is_dropdown_trigger = True
-
-    lbl_arr = tk.Label(
-        wrap, text="▾", fg=arrow_col, bg=bg_norm,
-        font=("Consolas", 8, "bold"), cursor="hand2"
-    )
-    lbl_arr.pack(side="right")
-    lbl_arr._is_dropdown_trigger = True
-
-    menu_obj = _PlateSlateDropdownMenu(root_win, wrap, before_open_cb=before_open_cb)
-
-    def _on_enter(e):
-        wrap.config(bg=bg_hover, highlightbackground=border_hover)
-        if lbl_main:
-            lbl_main.config(bg=bg_hover, fg=fg_hover)
-        lbl_arr.config(bg=bg_hover, fg="#FFFFFF")
-
-    def _on_leave(e):
-        wrap.config(bg=bg_norm, highlightbackground=border_norm)
-        if lbl_main:
-            lbl_main.config(bg=bg_norm, fg=fg_norm)
-        lbl_arr.config(bg=bg_norm, fg=arrow_col)
-
-    def _on_click(e):
-        _defer_tk_action(menu_obj.show_popup)
-        return "break"
-
-    widgets = [wrap, lbl_arr] + ([lbl_main] if lbl_main else [])
-    for w in widgets:
-        w.bind("<Enter>", _on_enter)
-        w.bind("<Leave>", _on_leave)
-        w.bind("<Button-1>", _on_click)
-
-    return wrap, menu_obj, lbl_main
 
 
 def _create_plate_social_icon_pill(parent, platform_type, label_text, on_click_cmd, bg_norm="#171B22", bg_hover="#232936"):
-    import tkinter as tk
-
-    border_norm = "#262D3B"
-    hover_accent = "#19A3D6" if platform_type == "bilibili" else "#0A84FF"
-
-    pill = tk.Frame(
-        parent, bg=bg_norm,
-        highlightbackground=border_norm, highlightcolor=border_norm, highlightthickness=1,
-        padx=9, pady=3, cursor="hand2"
+    return tk_ui_kit.create_social_icon_pill(
+        parent, platform_type, label_text, on_click_cmd, bg_norm=bg_norm, bg_hover=bg_hover
     )
-    cv = tk.Canvas(pill, width=18, height=16, bg=bg_norm, highlightthickness=0, bd=0, cursor="hand2")
-    cv.pack(side="left", padx=(0, 5))
-
-    if platform_type == "github":
-        cv.create_oval(1, 1, 15, 15, fill="#E2E8F0", outline="")
-        cv.create_polygon(3, 5, 5, 2, 7, 5, fill="#111317", outline="")
-        cv.create_polygon(9, 5, 11, 2, 13, 5, fill="#111317", outline="")
-        cv.create_oval(4, 4, 12, 11, fill="#111317", outline="")
-        cv.create_rectangle(6, 10, 10, 15, fill="#111317", outline="")
-        fg_col = "#CBD5E1"
-    elif platform_type == "youtube":
-        cv.create_rectangle(1, 2, 17, 14, fill="#EF4444", outline="#EF4444")
-        cv.create_polygon(7, 5, 7, 11, 13, 8, fill="#FFFFFF", outline="")
-        fg_col = "#CBD5E1"
-    elif platform_type == "bilibili":
-        cv.create_line(5, 1, 8, 4, fill="#19a3d6", width=2)
-        cv.create_line(13, 1, 10, 4, fill="#19a3d6", width=2)
-        cv.create_rectangle(2, 4, 16, 14, fill="#19a3d6", outline="#19a3d6")
-        cv.create_rectangle(4, 6, 14, 12, fill="#111317", outline="")
-        cv.create_line(6, 8, 8, 10, fill="#19a3d6", width=2)
-        cv.create_line(12, 8, 10, 10, fill="#19a3d6", width=2)
-        fg_col = "#CBD5E1"
-    else:
-        cv.create_rectangle(1, 3, 16, 13, fill="#111317", outline="#38BDF8", width=1)
-        cv.create_line(1, 3, 8, 9, 16, 3, fill="#38BDF8", width=1)
-        fg_col = "#38BDF8"
-
-    lbl = tk.Label(pill, text=label_text, fg=fg_col, bg=bg_norm, font=("Consolas", 8, "bold"), cursor="hand2")
-    lbl.pack(side="left")
-
-    def _on_enter(e):
-        pill.config(bg=bg_hover, highlightbackground=hover_accent, highlightcolor=hover_accent)
-        cv.config(bg=bg_hover)
-        lbl.config(bg=bg_hover, fg="#FFFFFF")
-
-    def _on_leave(e):
-        pill.config(bg=bg_norm, highlightbackground=border_norm, highlightcolor=border_norm)
-        cv.config(bg=bg_norm)
-        lbl.config(bg=bg_norm, fg=fg_col)
-
-    for w in (pill, cv, lbl):
-        w.bind("<Enter>", _on_enter)
-        w.bind("<Leave>", _on_leave)
-        w.bind("<Button-1>", lambda e: on_click_cmd())
-
-    return pill, lbl
 
 
 def show_image_plate_distance_dialog():
     import webbrowser
     import tkinter as tk
-    from tkinter import filedialog
 
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
@@ -2904,16 +2270,18 @@ def show_image_plate_distance_dialog():
     _install_global_single_tk_root_hook()
 
     existing_win = getattr(sys, "_LL_PLATE_DIST_WIN", None)
-    if existing_win is not None:
+    existing_ver = getattr(sys, "_LL_PLATE_DIST_WIN_VER", "")
+    if existing_win is not None and existing_ver == TOOL_VERSION_TAG:
         try:
             if existing_win.winfo_exists():
-                if getattr(sys, "_LL_DIST_SLATE_TICK_HANDLE", None) is None:
-                    saved_tick_fn = getattr(existing_win, "_ll_tick_pump_fn", None)
-                    if callable(saved_tick_fn):
-                        sys._LL_DIST_SLATE_TICK_HANDLE = unreal.register_slate_post_tick_callback(saved_tick_fn)
+                reg_fn = getattr(existing_win, "_ll_register_panel_fn", None)
+                if callable(reg_fn):
+                    reg_fn()
                 poll_fn = getattr(existing_win, "_ll_poll_shot_fn", None)
                 if callable(poll_fn):
                     try:
+                        poll_fn(force_clear_if_none=True)
+                    except TypeError:
                         poll_fn()
                     except Exception:
                         pass
@@ -2928,6 +2296,10 @@ def show_image_plate_distance_dialog():
             sys._LL_PLATE_DIST_WIN = None
 
     _cleanup_existing_plate_dialog(destroy_shared_root=False)
+    if existing_win is not None and existing_ver != TOOL_VERSION_TAG:
+        sys._LL_PLATE_DIST_WIN = None
+        sys._LL_PLATE_DIST_WIN_VER = ""
+        tk_ui_kit.retire_tk_window_safely(existing_win)
 
     C_BG_MAIN       = "#0E1015"
     C_DOCK_BG       = "#11141B"
@@ -2961,8 +2333,9 @@ def show_image_plate_distance_dialog():
     fallback_cm = float(dist_cfg.get("fallback_distance_cm", 400.0))
     saved_py_fast = str(dist_cfg.get("depth_pro_python_exe", "")).strip()
 
-    ep_hint, shot_hint, _, plate_act, init_seq_obj = pipe.get_active_shot_context()
+    ep_hint, shot_hint, _, plate_act, init_seq_obj = pipe.get_active_shot_context(require_open_sequence=True)
     shot_key_hint = f"{ep_hint}_{shot_hint}".upper() if ep_hint and shot_hint else ""
+    active_seq_name_ref = [init_seq_obj.get_name() if pipe._is_uobject_valid(init_seq_obj) else ""]
 
     cur_dist_cm = fallback_cm
     init_plate_label = ""
@@ -2972,7 +2345,7 @@ def show_image_plate_distance_dialog():
             init_plate_label = plate_act.get_actor_label()
         except Exception:
             init_plate_label = f"ImagePlate_{shot_hint}"
-    elif dist_cfg.get("manual_distance_cm") is not None:
+    elif shot_hint and dist_cfg.get("manual_distance_cm") is not None:
         cur_dist_cm = float(dist_cfg.get("manual_distance_cm"))
 
     init_dist_text = f"{cur_dist_cm:.1f}"
@@ -2987,7 +2360,8 @@ def show_image_plate_distance_dialog():
     _set_win32_window_cloaked(win, True)
     _paint_hwnd_dark_background(win)
     sys._LL_PLATE_DIST_WIN = win
-    win.title("UE5 ImagePlate Depth Pro Studio  —  实拍人物透视测距与深度校准中心  |  By LiangLiangArtist")
+    sys._LL_PLATE_DIST_WIN_VER = TOOL_VERSION_TAG
+    win.title(f"UE5 ImagePlate Depth Pro Studio  —  v{TOOL_VERSION_TAG} 实拍人物透视测距与深度校准中心  |  By LiangLiangArtist")
     win.configure(bg=C_BG_MAIN, highlightthickness=0, bd=0)
     win.attributes('-topmost', True)
     win.resizable(True, True)
@@ -3075,15 +2449,15 @@ def show_image_plate_distance_dialog():
         win, bg=C_DOCK_BG,
         highlightbackground=C_CARD_BORDER, highlightcolor=C_CARD_BORDER, highlightthickness=1
     )
-    header_bar.pack(fill="x", padx=14, pady=(10, 6))
+    header_bar.pack(side="top", fill="x", padx=14, pady=(10, 5))
 
     tk.Frame(header_bar, bg=C_ACCENT_BLUE, height=2).pack(fill="x")
 
-    header_body = tk.Frame(header_bar, bg=C_DOCK_BG, padx=14, pady=9)
+    header_body = tk.Frame(header_bar, bg=C_DOCK_BG, padx=14, pady=8)
     header_body.pack(fill="x")
 
     title_row = tk.Frame(header_body, bg=C_DOCK_BG)
-    title_row.pack(fill="x", pady=(0, 8))
+    title_row.pack(fill="x", pady=(0, 7))
 
     if logo_photo is not None:
         try:
@@ -3109,43 +2483,73 @@ def show_image_plate_distance_dialog():
         fg=C_TEXT_MAIN, bg=C_DOCK_BG, font=(FONT_UI, 11, "bold")
     ).pack(side="left")
     tk.Label(
-        title_row, text="  //  IMAGEPLATE METRIC DEPTH & PERSPECTIVE ALIGNMENT",
+        title_row, text="  //  IMAGEPLATE METRIC DEPTH",
         fg=C_TEXT_MUTED, bg=C_DOCK_BG, font=(FONT_MONO, 8)
     ).pack(side="left", pady=(2, 0))
 
     tk.Checkbutton(
         title_row, text="窗口置顶", variable=topmost_var,
-        command=lambda: win.attributes('-topmost', bool(topmost_var.get())),
+        command=lambda: _set_win32_topmost(win, bool(topmost_var.get())),
         fg=C_TEXT_SUB, bg=C_DOCK_BG, selectcolor=C_INPUT_BG,
         activebackground=C_DOCK_BG, activeforeground=C_TEXT_MAIN,
         font=(FONT_UI, 8), highlightthickness=0, bd=0, cursor="hand2"
     ).pack(side="right", padx=(12, 0))
 
     tk.Label(
-        title_row, text=" DEPTH PRO STUDIO ",
+        title_row, text=f" DEPTH PRO v{TOOL_VERSION_TAG} ",
         fg="#0E1015", bg=C_ACCENT_CYAN, font=(FONT_MONO, 8, "bold"), padx=7, pady=1
     ).pack(side="right")
 
-    ctx_row = tk.Frame(
+    # 上下文栏拆分为双微行卡片：行1展示当前打开的母版序列+底板状态+外部快捷入口；行2提供序列筛选与手动选取，彻底避免拥挤遮挡
+    ctx_box = tk.Frame(
         header_body, bg=C_SUBBAR_BG,
         highlightbackground="#222938", highlightcolor="#222938", highlightthickness=1,
         padx=10, pady=6
     )
-    ctx_row.pack(fill="x")
+    ctx_box.pack(fill="x")
 
-    tk.Label(ctx_row, text="ACTIVE SHOT", fg=C_ACCENT_GREEN, bg="#091512", font=(FONT_MONO, 7, "bold"), padx=5, pady=1).pack(side="left", padx=(0, 6))
-    tk.Label(ctx_row, text="母版序列:", fg=C_TEXT_SUB, bg=C_SUBBAR_BG, font=(FONT_UI, 9, "bold")).pack(side="left")
+    ctx_status_row = tk.Frame(ctx_box, bg=C_SUBBAR_BG)
+    ctx_status_row.pack(fill="x")
+
+    def _open_render_layer_panel():
+        try:
+            import LiangLiangUERenderLayer
+            LiangLiangUERenderLayer.show_render_layer_dialog()
+        except Exception as exc:
+            _set_log(f"⚠️ 打开渲染分层面板失败: {exc}", "#F87171", "● ERROR", C_ACCENT_RED)
+
+    btn_open_render_layer = tk.Button(
+        ctx_status_row, text="渲染分层面板 ↗",
+        command=lambda: _defer_tk_action(_open_render_layer_panel),
+        bg="#16324F", fg=C_ACCENT_CYAN, activebackground=C_ACCENT_BLUE, activeforeground="#FFFFFF",
+        font=(FONT_UI, 8, "bold"), relief="flat", bd=0, padx=10, pady=3, cursor="hand2"
+    )
+    btn_open_render_layer.pack(side="right", padx=(4, 0))
+    _bind_hover(btn_open_render_layer, "#16324F", C_ACCENT_BLUE, C_ACCENT_CYAN, "#FFFFFF")
+
+    btn_open_raw_dir = tk.Button(
+        ctx_status_row, text="打开源片目录 ↗",
+        command=lambda: _defer_tk_action(lambda: _open_folder_in_windows_explorer(cur_shot_raw_var.get().strip() or raw_root_var.get().strip())),
+        bg=C_BTN_DARK, fg=C_ACCENT_AMBER, activebackground=C_BTN_HOVER, activeforeground="#FFFFFF",
+        font=(FONT_UI, 8, "bold"), relief="flat", bd=0, padx=10, pady=3, cursor="hand2"
+    )
+    btn_open_raw_dir.pack(side="right", padx=(4, 0))
+    _bind_hover(btn_open_raw_dir, C_BTN_DARK, C_BTN_HOVER)
+
+    tk.Label(ctx_status_row, text="ACTIVE SHOT", fg=C_ACCENT_GREEN, bg="#091512", font=(FONT_MONO, 7, "bold"), padx=5, pady=1).pack(side="left", padx=(0, 6))
+    tk.Label(ctx_status_row, text="母版序列:", fg=C_TEXT_SUB, bg=C_SUBBAR_BG, font=(FONT_UI, 9, "bold")).pack(side="left")
 
     shot_badge_wrap = tk.Frame(
-        ctx_row,
+        ctx_status_row,
         bg="#0B211B" if shot_hint else "#241215",
         highlightbackground=C_ACCENT_GREEN if shot_hint else C_ACCENT_RED,
         highlightthickness=1
     )
     shot_badge_wrap.pack(side="left", padx=(6, 10))
+    init_seq_disp = active_seq_name_ref[0] or (f"{ep_hint.lower()}_cam{shot_hint}" if shot_hint else "")
     lbl_shot_badge = tk.Label(
         shot_badge_wrap,
-        text=f"● {ep_hint.lower()}_cam{shot_hint}" if shot_hint else "● 未导入相机 (请先导入或右侧选择)",
+        text=f"● {init_seq_disp}" if shot_hint else "● 未打开母版序列 (请先在UE打开或右侧选择)",
         fg="#34D399" if shot_hint else C_ACCENT_RED,
         bg="#0B211B" if shot_hint else "#241215",
         font=(FONT_MONO, 9, "bold"),
@@ -3154,10 +2558,10 @@ def show_image_plate_distance_dialog():
     )
     lbl_shot_badge.pack()
 
-    tk.Frame(ctx_row, bg=C_CARD_BORDER, width=1, height=18).pack(side="left", padx=(0, 10))
+    tk.Frame(ctx_status_row, bg=C_CARD_BORDER, width=1, height=18).pack(side="left", padx=(0, 10))
 
-    tk.Label(ctx_row, text="底板状态:", fg=C_TEXT_SUB, bg=C_SUBBAR_BG, font=(FONT_UI, 9, "bold")).pack(side="left")
-    plate_badge_wrap = tk.Frame(ctx_row, bg="#151922", highlightbackground="#2A3242", highlightthickness=1)
+    tk.Label(ctx_status_row, text="底板状态:", fg=C_TEXT_SUB, bg=C_SUBBAR_BG, font=(FONT_UI, 9, "bold")).pack(side="left")
+    plate_badge_wrap = tk.Frame(ctx_status_row, bg="#151922", highlightbackground="#2A3242", highlightthickness=1)
     plate_badge_wrap.pack(side="left", padx=(6, 8))
     lbl_plate_badge = tk.Label(
         plate_badge_wrap,
@@ -3172,13 +2576,17 @@ def show_image_plate_distance_dialog():
 
     def _update_ctx_badges(plate_label_str, d_cm):
         if shot_hint:
+            seq_disp = active_seq_name_ref[0] or f"{ep_hint.lower()}_cam{shot_hint}"
             shot_badge_wrap.config(bg="#0B211B", highlightbackground=C_ACCENT_GREEN)
-            lbl_shot_badge.config(text=f"● {ep_hint.lower()}_cam{shot_hint}", fg="#34D399", bg="#0B211B")
+            lbl_shot_badge.config(text=f"● {seq_disp}", fg="#34D399", bg="#0B211B")
         else:
             shot_badge_wrap.config(bg="#241215", highlightbackground=C_ACCENT_RED)
-            lbl_shot_badge.config(text="● 未导入相机 (请先导入或右侧选择)", fg=C_ACCENT_RED, bg="#241215")
+            lbl_shot_badge.config(text="● 未打开母版序列 (请先在UE打开或右侧选择)", fg=C_ACCENT_RED, bg="#241215")
 
-        if not plate_label_str:
+        if not shot_hint:
+            plate_badge_wrap.config(bg="#151922", highlightbackground="#2A3242")
+            lbl_plate_badge.config(text=f"● 未绑定序列底板 (默认 {fallback_cm:.1f} cm)", fg=C_TEXT_MUTED, bg="#151922")
+        elif not plate_label_str:
             plate_badge_wrap.config(bg="#151922", highlightbackground="#2A3242")
             lbl_plate_badge.config(text=f"● 暂无 ImagePlate (默认 {fallback_cm:.1f} cm)", fg=C_TEXT_MUTED, bg="#151922")
         elif abs(d_cm - fallback_cm) < 0.1:
@@ -3190,49 +2598,35 @@ def show_image_plate_distance_dialog():
 
     _update_ctx_badges(init_plate_label, cur_dist_cm)
 
-    def _open_render_layer_panel():
-        try:
-            import LiangLiangUERenderLayer
-            LiangLiangUERenderLayer.show_render_layer_dialog()
-        except Exception as exc:
-            _set_log(f"⚠️ 打开渲染分层面板失败: {exc}", "#F87171", "● ERROR", C_ACCENT_RED)
+    tk.Frame(ctx_box, bg="#1E2430", height=1).pack(fill="x", pady=(6, 5))
 
-    btn_open_render_layer = tk.Button(
-        ctx_row, text="渲染分层面板 ↗",
-        command=lambda: _defer_tk_action(_open_render_layer_panel),
-        bg="#16324F", fg=C_ACCENT_CYAN, activebackground=C_ACCENT_BLUE, activeforeground="#FFFFFF",
-        font=(FONT_UI, 8, "bold"), relief="flat", bd=0, padx=10, pady=3, cursor="hand2"
-    )
-    btn_open_render_layer.pack(side="right", padx=(3, 0))
-    _bind_hover(btn_open_render_layer, "#16324F", C_ACCENT_BLUE, C_ACCENT_CYAN, "#FFFFFF")
+    ctx_nav_row = tk.Frame(ctx_box, bg=C_SUBBAR_BG)
+    ctx_nav_row.pack(fill="x")
 
-    btn_open_raw_dir = tk.Button(
-        ctx_row, text="打开源片目录 ↗",
-        command=lambda: _defer_tk_action(lambda: _open_folder_in_windows_explorer(cur_shot_raw_var.get().strip() or raw_root_var.get().strip())),
-        bg=C_BTN_DARK, fg=C_ACCENT_AMBER, activebackground=C_BTN_HOVER, activeforeground="#FFFFFF",
-        font=(FONT_UI, 8, "bold"), relief="flat", bd=0, padx=10, pady=3, cursor="hand2"
-    )
-    btn_open_raw_dir.pack(side="right", padx=(3, 0))
-    _bind_hover(btn_open_raw_dir, C_BTN_DARK, C_BTN_HOVER)
+    tk.Label(ctx_nav_row, text="AUTO-SYNC", fg=C_ACCENT_CYAN, bg="#0D1926", font=(FONT_MONO, 7, "bold"), padx=5, pady=1).pack(side="left", padx=(0, 6))
+    tk.Label(
+        ctx_nav_row, text="UE Sequencer 打开/关闭时自动同步，或从右侧手动筛选及拾取序列",
+        fg=C_TEXT_MUTED, bg=C_SUBBAR_BG, font=(FONT_UI, 8), anchor="w"
+    ).pack(side="left")
 
     btn_sync_scene = tk.Button(
-        ctx_row, text="拾取UE选中序列",
+        ctx_nav_row, text="拾取UE选中序列",
         command=lambda: _pick_ue_selected_sequence(),
         bg=C_BTN_DARK, fg=C_TEXT_MAIN, activebackground=C_BTN_HOVER, activeforeground="#FFFFFF",
         font=(FONT_UI, 8), relief="flat", bd=0, padx=10, pady=3, cursor="hand2"
     )
-    btn_sync_scene.pack(side="right", padx=3)
+    btn_sync_scene.pack(side="right", padx=(4, 0))
     _bind_hover(btn_sync_scene, C_BTN_DARK, C_BTN_HOVER)
 
     mb_shot_switch, menu_shot_switch, _ = _create_plate_slate_dropdown_button(
-        ctx_row, "选择母版镜头 ▾", win, style="primary", padx=11, pady=3,
+        ctx_nav_row, "选择母版镜头 ▾", win, style="primary", padx=11, pady=3,
         before_open_cb=lambda: _populate_shot_switch_menu()
     )
-    mb_shot_switch.pack(side="right", padx=(3, 3))
+    mb_shot_switch.pack(side="right", padx=(4, 0))
 
-    # --- 与 LiangLiangUERenderLayer.py 一模一样的镜头前缀筛选舱 ---
+    # --- 与 LiangLiangUERenderLayer.py 一致的镜头前缀筛选舱 ---
     flt_capsule = tk.Frame(
-        ctx_row, bg="#0F131A",
+        ctx_nav_row, bg="#0F131A",
         highlightbackground="#283142", highlightcolor=C_ACCENT_BLUE, highlightthickness=1,
         padx=6, pady=2
     )
@@ -3244,7 +2638,7 @@ def show_image_plate_distance_dialog():
     ).pack(side="left", padx=(2, 4))
 
     ent_seq_filter = tk.Entry(
-        flt_capsule, textvariable=seq_filter_var, width=9,
+        flt_capsule, textvariable=seq_filter_var, width=10,
         bg=C_INPUT_BG, fg=C_TEXT_MAIN, insertbackground="#FFFFFF",
         relief="flat", highlightbackground=C_INPUT_BORDER, highlightcolor=C_ACCENT_BLUE, highlightthickness=1,
         font=(FONT_MONO, 8, "bold")
@@ -3303,18 +2697,33 @@ def show_image_plate_distance_dialog():
 
     seq_filter_var.trace_add("write", _on_seq_filter_var_changed)
 
+    # 底部先锚定 (Bottom-First)：命令底座与 Footer 先占底边，杜绝缩放/高DPI下按钮掉出屏幕或被挤压
+    footer_bar = tk.Frame(
+        win, bg=C_DOCK_BG,
+        highlightbackground="#202530", highlightcolor="#202530", highlightthickness=1,
+        padx=14, pady=6
+    )
+    footer_bar.pack(side="bottom", fill="x", padx=14, pady=(2, 10))
+
+    btn_bar = tk.Frame(
+        win, bg=C_DOCK_BG,
+        highlightbackground=C_CARD_BORDER, highlightcolor=C_CARD_BORDER, highlightthickness=1,
+        padx=12, pady=8
+    )
+    btn_bar.pack(side="bottom", fill="x", padx=14, pady=(4, 4))
+
     card_mode = tk.Frame(
         win, bg=C_CARD_BG,
         highlightbackground=C_CARD_BORDER, highlightcolor=C_CARD_BORDER, highlightthickness=1
     )
-    card_mode.pack(fill="x", padx=14, pady=5)
+    card_mode.pack(side="top", fill="x", padx=14, pady=4)
 
     _create_section_header(
         card_mode, "01", "底板深度策略与参数设置 (METRIC DEPTH & PARAMETERS)",
         subtitle_en="CM / REAL-TIME SYNC", bar_color=C_ACCENT_BLUE
     )
 
-    body_mode = tk.Frame(card_mode, bg=C_CARD_BG, padx=14, pady=10)
+    body_mode = tk.Frame(card_mode, bg=C_CARD_BG, padx=14, pady=9)
     body_mode.pack(fill="x")
 
     mode_grid = tk.Frame(body_mode, bg=C_CARD_BG)
@@ -3323,69 +2732,87 @@ def show_image_plate_distance_dialog():
     mode_grid.columnconfigure(1, weight=1, uniform="m_cols")
 
     opt_row_auto = tk.Frame(
-        mode_grid, bg=C_SUBBAR_BG, height=32,
+        mode_grid, bg=C_SUBBAR_BG,
         highlightbackground="#222834", highlightcolor="#222834", highlightthickness=1,
-        padx=12, cursor="hand2"
+        padx=12, pady=6, cursor="hand2"
     )
     opt_row_auto.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-    opt_row_auto.pack_propagate(False)
 
+    top_auto = tk.Frame(opt_row_auto, bg=C_SUBBAR_BG, cursor="hand2")
+    top_auto.pack(fill="x")
     rb_auto = tk.Radiobutton(
-        opt_row_auto,
-        text="模式一：AI 自动测距模式  [ 分析未抠像源片透视并同步 ]",
+        top_auto,
+        text="模式一：AI 自动测距模式",
         variable=mode_var, value="auto",
         fg=C_TEXT_MAIN, bg=C_SUBBAR_BG, selectcolor=C_INPUT_BG,
         activebackground=C_SUBBAR_BG, activeforeground="#FFFFFF",
         font=(FONT_UI, 9, "bold"), highlightthickness=0, bd=0, cursor="hand2"
     )
-    rb_auto.pack(side="left", fill="y")
-
-    lbl_tag_auto = tk.Label(opt_row_auto, text="● DEPTH PRO", fg=C_ACCENT_CYAN, bg=C_SUBBAR_BG, font=(FONT_MONO, 8, "bold"), cursor="hand2")
-    lbl_tag_auto.pack(side="right", fill="y")
+    rb_auto.pack(side="left")
+    lbl_tag_auto = tk.Label(top_auto, text="● DEPTH PRO", fg=C_ACCENT_CYAN, bg=C_SUBBAR_BG, font=(FONT_MONO, 8, "bold"), cursor="hand2")
+    lbl_tag_auto.pack(side="right")
+    lbl_sub_auto = tk.Label(
+        opt_row_auto, text="分析未抠像源片人物透视深度，并自动实时同步 ImagePlate 底板",
+        fg=C_TEXT_MUTED, bg=C_SUBBAR_BG, font=(FONT_UI, 8), anchor="w", cursor="hand2"
+    )
+    lbl_sub_auto.pack(fill="x", pady=(2, 0), padx=(20, 0))
 
     opt_row_manual = tk.Frame(
-        mode_grid, bg=C_SUBBAR_BG, height=32,
+        mode_grid, bg=C_SUBBAR_BG,
         highlightbackground="#222834", highlightcolor="#222834", highlightthickness=1,
-        padx=12, cursor="hand2"
+        padx=12, pady=6, cursor="hand2"
     )
     opt_row_manual.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-    opt_row_manual.pack_propagate(False)
 
+    top_manual = tk.Frame(opt_row_manual, bg=C_SUBBAR_BG, cursor="hand2")
+    top_manual.pack(fill="x")
     rb_manual = tk.Radiobutton(
-        opt_row_manual,
-        text="模式二：默认 / 手动距离模式  [ 默认 400.0 cm，可手动修改覆盖 ]",
+        top_manual,
+        text="模式二：默认 / 手动距离模式",
         variable=mode_var, value="manual",
         fg=C_TEXT_SUB, bg=C_SUBBAR_BG, selectcolor=C_INPUT_BG,
         activebackground=C_SUBBAR_BG, activeforeground="#FFFFFF",
         font=(FONT_UI, 9, "bold"), highlightthickness=0, bd=0, cursor="hand2"
     )
-    rb_manual.pack(side="left", fill="y")
+    rb_manual.pack(side="left")
+    lbl_tag_manual = tk.Label(top_manual, text="DEFAULT / CM", fg=C_TEXT_MUTED, bg=C_SUBBAR_BG, font=(FONT_MONO, 8, "bold"), cursor="hand2")
+    lbl_tag_manual.pack(side="right")
+    lbl_sub_manual = tk.Label(
+        opt_row_manual, text=f"锁定默认 {fallback_cm:.1f} cm，支持随时手动微调或直接覆盖场景距离",
+        fg=C_TEXT_MUTED, bg=C_SUBBAR_BG, font=(FONT_UI, 8), anchor="w", cursor="hand2"
+    )
+    lbl_sub_manual.pack(fill="x", pady=(2, 0), padx=(20, 0))
 
-    lbl_tag_manual = tk.Label(opt_row_manual, text="DEFAULT / CM", fg=C_TEXT_MUTED, bg=C_SUBBAR_BG, font=(FONT_MONO, 8, "bold"), cursor="hand2")
-    lbl_tag_manual.pack(side="right", fill="y")
-
-    for w in (opt_row_auto, lbl_tag_auto):
+    for w in (opt_row_auto, top_auto, lbl_tag_auto, lbl_sub_auto):
         w.bind("<Button-1>", lambda e: mode_var.set("auto"))
-    for w in (opt_row_manual, lbl_tag_manual):
+    for w in (opt_row_manual, top_manual, lbl_tag_manual, lbl_sub_manual):
         w.bind("<Button-1>", lambda e: mode_var.set("manual"))
 
     def _sync_mode_visuals(*args):
         if mode_var.get() == "auto":
             opt_row_auto.config(bg="#112421", highlightbackground=C_ACCENT_GREEN, highlightcolor=C_ACCENT_GREEN)
+            top_auto.config(bg="#112421")
             rb_auto.config(bg="#112421", fg="#FFFFFF", activebackground="#112421")
             lbl_tag_auto.config(bg="#112421", fg="#34D399", text="● 当前启用")
+            lbl_sub_auto.config(bg="#112421", fg="#A7F3D0")
 
             opt_row_manual.config(bg=C_SUBBAR_BG, highlightbackground="#222834", highlightcolor="#222834")
+            top_manual.config(bg=C_SUBBAR_BG)
             rb_manual.config(bg=C_SUBBAR_BG, fg=C_TEXT_SUB, activebackground=C_SUBBAR_BG)
             lbl_tag_manual.config(bg=C_SUBBAR_BG, fg=C_TEXT_MUTED, text="DEFAULT / CM")
+            lbl_sub_manual.config(bg=C_SUBBAR_BG, fg=C_TEXT_MUTED)
         else:
             opt_row_manual.config(bg=C_ACTIVE_ROW_BG, highlightbackground=C_ACCENT_BLUE, highlightcolor=C_ACCENT_BLUE)
+            top_manual.config(bg=C_ACTIVE_ROW_BG)
             rb_manual.config(bg=C_ACTIVE_ROW_BG, fg="#FFFFFF", activebackground=C_ACTIVE_ROW_BG)
             lbl_tag_manual.config(bg=C_ACTIVE_ROW_BG, fg=C_ACCENT_CYAN, text="● 当前启用")
+            lbl_sub_manual.config(bg=C_ACTIVE_ROW_BG, fg="#BAE6FD")
 
             opt_row_auto.config(bg=C_SUBBAR_BG, highlightbackground="#222834", highlightcolor="#222834")
+            top_auto.config(bg=C_SUBBAR_BG)
             rb_auto.config(bg=C_SUBBAR_BG, fg=C_TEXT_SUB, activebackground=C_SUBBAR_BG)
             lbl_tag_auto.config(bg=C_SUBBAR_BG, fg=C_TEXT_MUTED, text="DEPTH PRO")
+            lbl_sub_auto.config(bg=C_SUBBAR_BG, fg=C_TEXT_MUTED)
 
     mode_var.trace_add("write", _sync_mode_visuals)
     _sync_mode_visuals()
@@ -3397,55 +2824,65 @@ def show_image_plate_distance_dialog():
     )
     param_strip.pack(fill="x")
 
-    tk.Label(param_strip, text="METRIC", fg=C_ACCENT_CYAN, bg="#0A121E", font=(FONT_MONO, 7, "bold"), padx=5, pady=1).pack(side="left", padx=(0, 6))
-    tk.Label(param_strip, text="底板距离 (cm):", fg=C_TEXT_MAIN, bg=C_SUBBAR_BG, font=(FONT_UI, 9, "bold")).pack(side="left")
-    ent_dist = tk.Entry(
-        param_strip, textvariable=dist_cm_var, width=11, bg=C_INPUT_BG, fg=C_ACCENT_CYAN,
-        insertbackground="#FFFFFF", relief="flat",
-        highlightbackground=C_INPUT_BORDER, highlightcolor=C_ACCENT_BLUE, highlightthickness=1,
-        font=(FONT_MONO, 9, "bold")
-    )
-    ent_dist.pack(side="left", padx=(8, 6), ipady=3)
-    tk.Label(param_strip, text=f"(默认 {fallback_cm:.1f} cm，AI 测距后自动更新，也可手动输入微调)", fg=C_TEXT_MUTED, bg=C_SUBBAR_BG, font=(FONT_UI, 8)).pack(side="left")
-
-    tk.Checkbutton(
-        param_strip, text="启用前景人物主体识别 (自动过滤远山/天空背景干扰)",
-        variable=auto_seg_var, fg=C_TEXT_SUB, bg=C_SUBBAR_BG, selectcolor=C_INPUT_BG,
-        activebackground=C_SUBBAR_BG, activeforeground=C_TEXT_MAIN,
-        font=(FONT_UI, 8), highlightthickness=0, bd=0, cursor="hand2"
-    ).pack(side="right")
-
-    tk.Frame(param_strip, bg=C_CARD_BORDER, width=1, height=18).pack(side="right", padx=14)
+    p_row1 = tk.Frame(param_strip, bg=C_SUBBAR_BG)
+    p_row1.pack(fill="x")
 
     mb_frame_preset, menu_frame_preset, _ = _create_plate_slate_dropdown_button(
-        param_strip, "快速选帧 ▾", win, style="secondary", padx=9, pady=2,
+        p_row1, "快速选帧 ▾", win, style="secondary", padx=9, pady=2,
         before_open_cb=lambda: _populate_frame_preset_menu()
     )
     mb_frame_preset.pack(side="right", padx=(4, 0))
 
     ent_off = tk.Entry(
-        param_strip, textvariable=frame_off_var, width=6, bg=C_INPUT_BG, fg=C_TEXT_MAIN,
+        p_row1, textvariable=frame_off_var, width=6, bg=C_INPUT_BG, fg=C_TEXT_MAIN,
         insertbackground="#FFFFFF", relief="flat",
         highlightbackground=C_INPUT_BORDER, highlightcolor=C_ACCENT_BLUE, highlightthickness=1,
         font=(FONT_MONO, 9, "bold")
     )
     ent_off.pack(side="right", padx=(6, 4), ipady=3)
-    tk.Label(param_strip, text="测距参考帧偏移:", fg=C_TEXT_SUB, bg=C_SUBBAR_BG, font=(FONT_UI, 8, "bold")).pack(side="right")
+    tk.Label(p_row1, text="测距参考帧偏移:", fg=C_TEXT_SUB, bg=C_SUBBAR_BG, font=(FONT_UI, 8, "bold")).pack(side="right")
+
+    tk.Label(p_row1, text="METRIC", fg=C_ACCENT_CYAN, bg="#0A121E", font=(FONT_MONO, 7, "bold"), padx=5, pady=1).pack(side="left", padx=(0, 6))
+    tk.Label(p_row1, text="底板距离 (cm):", fg=C_TEXT_MAIN, bg=C_SUBBAR_BG, font=(FONT_UI, 9, "bold")).pack(side="left")
+    ent_dist = tk.Entry(
+        p_row1, textvariable=dist_cm_var, width=11, bg=C_INPUT_BG, fg=C_ACCENT_CYAN,
+        insertbackground="#FFFFFF", relief="flat",
+        highlightbackground=C_INPUT_BORDER, highlightcolor=C_ACCENT_BLUE, highlightthickness=1,
+        font=(FONT_MONO, 9, "bold")
+    )
+    ent_dist.pack(side="left", padx=(8, 8), ipady=3)
+    tk.Label(p_row1, text=f"(默认 {fallback_cm:.1f} cm，AI 测距后自动更新，也可手动输入微调)", fg=C_TEXT_MUTED, bg=C_SUBBAR_BG, font=(FONT_UI, 8)).pack(side="left")
+
+    tk.Frame(param_strip, bg="#1E2430", height=1).pack(fill="x", pady=(6, 5))
+
+    p_row2 = tk.Frame(param_strip, bg=C_SUBBAR_BG)
+    p_row2.pack(fill="x")
+
+    tk.Checkbutton(
+        p_row2, text="启用前景人物主体识别 (自动过滤远山/天空背景干扰)",
+        variable=auto_seg_var, fg=C_TEXT_SUB, bg=C_SUBBAR_BG, selectcolor=C_INPUT_BG,
+        activebackground=C_SUBBAR_BG, activeforeground=C_TEXT_MAIN,
+        font=(FONT_UI, 8), highlightthickness=0, bd=0, cursor="hand2"
+    ).pack(side="left")
+    tk.Label(
+        p_row2, text="ⓘ 测距完成后自动更新距离框并实时对齐当前场景 ImagePlate 深度",
+        fg=C_TEXT_MUTED, bg=C_SUBBAR_BG, font=(FONT_UI, 8)
+    ).pack(side="right")
 
     card_raw = tk.Frame(
         win, bg=C_CARD_BG,
         highlightbackground=C_CARD_BORDER, highlightcolor=C_CARD_BORDER, highlightthickness=1
     )
-    card_raw.pack(fill="x", padx=14, pady=5)
+    card_raw.pack(side="top", fill="x", padx=14, pady=4)
 
     hdr_raw = _create_section_header(
         card_raw, "02", "未抠像源片目录与多版本联动 (UNKEYED RAW PLATE & VERSIONS)",
         subtitle_en="", bar_color=C_ACCENT_GREEN
     )
-    badge_ver = tk.Label(hdr_raw, text="● 待导入相机", fg=C_TEXT_MUTED, bg=C_CARD_HEADER, font=(FONT_UI, 8, "bold"))
+    badge_ver = tk.Label(hdr_raw, text="● 待打开母版序列", fg=C_TEXT_MUTED, bg=C_CARD_HEADER, font=(FONT_UI, 8, "bold"))
     badge_ver.pack(side="right")
 
-    grid_raw = tk.Frame(card_raw, bg=C_CARD_BG, padx=14, pady=10)
+    grid_raw = tk.Frame(card_raw, bg=C_CARD_BG, padx=14, pady=8)
     grid_raw.pack(fill="x")
     grid_raw.columnconfigure(1, weight=1)
 
@@ -3511,29 +2948,29 @@ def show_image_plate_distance_dialog():
     _bind_hover(btn_br_shot, C_BTN_DARK, C_BTN_HOVER)
 
     t_r2 = tk.Frame(grid_raw, bg=C_CARD_BG)
-    t_r2.grid(row=2, column=0, sticky="w", padx=(2, 8), pady=(5, 2))
+    t_r2.grid(row=2, column=0, sticky="w", padx=(2, 8), pady=(4, 2))
     tk.Label(t_r2, text="VERSION ", fg=C_ACCENT_AMBER, bg="#0D1016", font=(FONT_MONO, 7, "bold"), padx=4, pady=1).pack(side="left", padx=(0, 6))
     tk.Label(t_r2, text="源片版本选择:", fg=C_TEXT_MAIN, bg=C_CARD_BG, font=(FONT_UI, 9, "bold")).pack(side="left")
 
     ver_row_right = tk.Frame(grid_raw, bg=C_CARD_BG)
-    ver_row_right.grid(row=2, column=1, columnspan=2, sticky="ew", padx=6, pady=(5, 2))
+    ver_row_right.grid(row=2, column=1, columnspan=2, sticky="ew", padx=6, pady=(4, 2))
 
     mb_ver, menu_ver, lbl_ver_btn_text = _create_plate_slate_dropdown_button(
-        ver_row_right, "待导入相机 ▾", win, style="primary", padx=12, pady=3
+        ver_row_right, "待打开母版序列 ▾", win, style="primary", padx=12, pady=3
     )
     mb_ver.pack(side="left", padx=(0, 12))
 
     tk.Label(
         ver_row_right,
-        text="说明：自动扫描当前镜头下 v001~v006 等未抠像版本并默认锁定最新版；若最新版有运动模糊，可下拉切换旧版本对比测距",
-        fg=C_TEXT_MUTED, bg=C_CARD_BG, font=(FONT_UI, 8), anchor="w"
+        text="说明：自动扫描当前镜头下 v001~v006 等未抠像版本并锁定最新版；若存在运动模糊可下拉切旧版对比测距",
+        fg=C_TEXT_MUTED, bg=C_CARD_BG, font=(FONT_UI, 8), anchor="w", justify="left", wraplength=620,
     ).pack(side="left", fill="x", expand=True)
 
     card_env = tk.Frame(
         win, bg=C_CARD_BG,
         highlightbackground=C_CARD_BORDER, highlightcolor=C_CARD_BORDER, highlightthickness=1
     )
-    card_env.pack(fill="x", padx=14, pady=5)
+    card_env.pack(side="top", fill="x", padx=14, pady=4)
 
     hdr_env = _create_section_header(
         card_env, "03", "DEPTH PRO 算力引擎环境 (OPTIONAL ENGINE — 无环境自动回退默认距离)",
@@ -3548,7 +2985,7 @@ def show_image_plate_distance_dialog():
     )
     env_status_lbl.pack(side="right")
 
-    grid_env = tk.Frame(card_env, bg=C_CARD_BG, padx=14, pady=9)
+    grid_env = tk.Frame(card_env, bg=C_CARD_BG, padx=14, pady=8)
     grid_env.pack(fill="x")
     grid_env.columnconfigure(1, weight=1)
 
@@ -3581,7 +3018,7 @@ def show_image_plate_distance_dialog():
         win, bg=C_CARD_BG,
         highlightbackground=C_CARD_BORDER, highlightcolor=C_CARD_BORDER, highlightthickness=1
     )
-    card_log.pack(fill="x", padx=14, pady=5)
+    card_log.pack(side="top", fill="both", expand=True, padx=14, pady=4)
 
     hdr_log = _create_section_header(
         card_log, "04", "测距状态与实时输出结果 (TELEMETRY & RESULT LOG)",
@@ -3590,15 +3027,15 @@ def show_image_plate_distance_dialog():
     badge_log_status = tk.Label(hdr_log, text="● READY", fg=C_ACCENT_GREEN, bg=C_CARD_HEADER, font=(FONT_MONO, 8, "bold"))
     badge_log_status.pack(side="right")
 
-    body_log = tk.Frame(card_log, bg=C_CARD_BG, padx=14, pady=8)
-    body_log.pack(fill="x")
+    body_log = tk.Frame(card_log, bg=C_CARD_BG, padx=14, pady=7)
+    body_log.pack(fill="both", expand=True)
 
     txt_log = tk.Text(
-        body_log, height=4, bg=C_INPUT_BG, fg=C_ACCENT_CYAN,
+        body_log, height=3, bg=C_INPUT_BG, fg=C_ACCENT_CYAN,
         relief="flat", bd=0, highlightbackground=C_INPUT_BORDER, highlightcolor=C_ACCENT_BLUE, highlightthickness=1,
         font=(FONT_UI, 9), wrap="word", padx=10, pady=6
     )
-    txt_log.pack(fill="x")
+    txt_log.pack(fill="both", expand=True)
 
     def _set_log(msg_text, fg_color=C_ACCENT_CYAN, pill_text="● READY", pill_color=C_ACCENT_GREEN):
         try:
@@ -3618,8 +3055,8 @@ def show_image_plate_distance_dialog():
         )
     else:
         init_msg = (
-            f"已就绪 · 当前场景尚未导入任何相机或 ImagePlate（默认底板距离 {fallback_cm:.1f} cm）。\n"
-            f"请先在【镜头装配】面板导入相机 FBX，或从顶部【选择母版镜头 ▾】选择镜头。"
+            f"已就绪 · 当前 UE 未打开任何母版镜头序列（默认底板距离 {fallback_cm:.1f} cm）。\n"
+            f"请在 UE Sequencer 中打开母版序列，或使用顶部【选择母版镜头 ▾】/【拾取UE选中序列】。"
         )
     _set_log(init_msg, C_ACCENT_CYAN, "● READY", C_ACCENT_GREEN)
 
@@ -3627,6 +3064,7 @@ def show_image_plate_distance_dialog():
     manual_shot_override = {"active": False}
     last_polled_sig = [("", "", fallback_cm)]
     _last_polled_seq_pkg = [init_seq_obj.get_path_name().split('.')[0] if pipe._is_uobject_valid(init_seq_obj) else ""]
+    _seq_confirmed_open_in_ue = [bool(pipe._is_uobject_valid(init_seq_obj))]
 
     def _set_ver_button_label(txt):
         if lbl_ver_btn_text:
@@ -3663,41 +3101,62 @@ def show_image_plate_distance_dialog():
             cfg.setdefault("shot_raw_dir_map", {})[shot_key_hint] = ver_dir
             pipe.save_config(cfg)
 
+    def _load_seq_asset_compat(pkg_p):
+        if not pkg_p:
+            return None
+        try:
+            ed_sub = unreal.get_editor_subsystem(unreal.EditorAssetSubsystem)
+            if ed_sub and ed_sub.does_asset_exist(pkg_p):
+                return ed_sub.load_asset(pkg_p)
+        except Exception:
+            pass
+        try:
+            if hasattr(unreal, "EditorAssetLibrary") and hasattr(unreal.EditorAssetLibrary, "does_asset_exist"):
+                if unreal.EditorAssetLibrary.does_asset_exist(pkg_p):
+                    return unreal.EditorAssetLibrary.load_asset(pkg_p)
+        except Exception:
+            pass
+        return None
+
+    def _is_seq_like(obj):
+        if not pipe._is_uobject_valid(obj):
+            return False
+        if hasattr(unreal, "LevelSequence") and isinstance(obj, unreal.LevelSequence):
+            return True
+        return hasattr(obj, "get_playback_start") and hasattr(obj, "get_bindings")
+
     def _select_and_open_seq_by_path(seq_pkg_path):
         """
         与 LiangLiangUERenderLayer.py 100% 一致的镜头切换逻辑：
         加载并在编辑器中直接打开对应的 LevelSequence，然后刷新面板状态！
         """
         nonlocal ep_hint, shot_hint, shot_key_hint
-        if seq_pkg_path and unreal.EditorAssetLibrary.does_asset_exist(seq_pkg_path):
-            seq_obj = unreal.EditorAssetLibrary.load_asset(seq_pkg_path)
-            if pipe._is_uobject_valid(seq_obj) and isinstance(seq_obj, unreal.LevelSequence):
-                try:
-                    unreal.LevelSequenceEditorBlueprintLibrary.open_level_sequence(seq_obj)
-                except Exception as e:
-                    print(f"[CamWorkflow] 打开序列提示: {e}")
-                ep_parsed, shot_parsed = pipe.parse_ep_and_shot_from_seq(seq_obj)
-                manual_shot_override["active"] = True
-                ep_hint = ep_parsed.upper()
-                shot_hint = str(shot_parsed)
-                shot_key_hint = f"{ep_hint}_{shot_hint}"
-                _last_polled_seq_pkg[0] = seq_obj.get_path_name().split('.')[0]
-                _refresh_shot_and_versions(manual_override_shot=True)
+        seq_obj = _load_seq_asset_compat(seq_pkg_path)
+        if _is_seq_like(seq_obj):
+            try:
+                unreal.LevelSequenceEditorBlueprintLibrary.open_level_sequence(seq_obj)
+            except Exception as e:
+                print(f"[CamWorkflow] 打开序列提示: {e}")
+            ep_parsed, shot_parsed = pipe.parse_ep_and_shot_from_seq(seq_obj)
+            manual_shot_override["active"] = True
+            ep_hint = ep_parsed.upper()
+            shot_hint = str(shot_parsed)
+            shot_key_hint = f"{ep_hint}_{shot_hint}"
+            active_seq_name_ref[0] = seq_obj.get_name()
+            _last_polled_seq_pkg[0] = seq_obj.get_path_name().split('.')[0]
+            _seq_confirmed_open_in_ue[0] = pipe._is_uobject_valid(ue_helpers.get_open_level_sequence_in_editor())
+            _refresh_shot_and_versions(manual_override_shot=True)
 
     def _pick_ue_selected_sequence():
         """与 LiangLiangUERenderLayer.py 一致的【拾取UE选中序列】逻辑"""
         nonlocal ep_hint, shot_hint, shot_key_hint
-        cand_seq = None
-        try:
-            cur_s = unreal.LevelSequenceEditorBlueprintLibrary.get_current_level_sequence()
-            if pipe._is_uobject_valid(cur_s):
-                cand_seq = cur_s
-        except Exception:
-            pass
+        cand_seq = ue_helpers.get_open_level_sequence_in_editor()
+        if not pipe._is_uobject_valid(cand_seq):
+            cand_seq = None
         if not cand_seq:
             try:
                 for asset in (unreal.EditorUtilityLibrary.get_selected_assets() or []):
-                    if pipe._is_uobject_valid(asset) and isinstance(asset, unreal.LevelSequence):
+                    if _is_seq_like(asset):
                         cand_seq = asset
                         break
             except Exception:
@@ -3705,6 +3164,13 @@ def show_image_plate_distance_dialog():
         if pipe._is_uobject_valid(cand_seq):
             _select_and_open_seq_by_path(cand_seq.get_path_name().split('.')[0])
         else:
+            manual_shot_override["active"] = False
+            ep_hint = ""
+            shot_hint = ""
+            shot_key_hint = ""
+            active_seq_name_ref[0] = ""
+            _last_polled_seq_pkg[0] = ""
+            _seq_confirmed_open_in_ue[0] = False
             _refresh_shot_and_versions(manual_override_shot=False)
 
     def _populate_shot_switch_menu():
@@ -3744,62 +3210,12 @@ def show_image_plate_distance_dialog():
             else:
                 menu_shot_switch.add_command(label="  (工程中暂未找到母版主镜头序列)", state="disabled")
 
-    def _refresh_shot_and_versions(preferred_ver="", manual_override_shot=False, explicit_ep="", explicit_shot=""):
-        nonlocal ep_hint, shot_hint, shot_key_hint
-        if getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False) or getattr(sys, "_LL_IS_EXECUTING_ACTION", False):
+    _raw_scan_token = [0]
+
+    def _apply_raw_scan_result(ep_snap, shot_snap, root_in_snap, resolved_dir, used_ver, ver_items):
+        if not win.winfo_exists():
             return
-
-        if explicit_ep and explicit_shot:
-            manual_shot_override["active"] = False
-            ep_hint = explicit_ep.upper()
-            shot_hint = str(explicit_shot)
-            shot_key_hint = f"{ep_hint}_{shot_hint}"
-        elif not manual_override_shot:
-            manual_shot_override["active"] = False
-            ep_hint, shot_hint, _, _, cur_seq_now = pipe.get_active_shot_context()
-            shot_key_hint = f"{ep_hint}_{shot_hint}".upper() if ep_hint and shot_hint else ""
-            _last_polled_seq_pkg[0] = cur_seq_now.get_path_name().split('.')[0] if pipe._is_uobject_valid(cur_seq_now) else ""
-
-        root_in = raw_root_var.get().strip()
-        if root_in:
-            b_root, s_path, p_ver = pipe.normalize_raw_plate_location(root_in)
-            cur_saved = pipe.get_distance_settings()
-            if not s_path:
-                s_path = cur_saved.get("raw_plate_subpath", "")
-            pipe.save_distance_settings({
-                "raw_plate_base_root": b_root,
-                "raw_plate_subpath": s_path,
-            })
-            if not preferred_ver and p_ver:
-                preferred_ver = p_ver
-        else:
-            pipe.save_distance_settings({
-                "raw_plate_base_root": "",
-                "raw_plate_dir_override": "",
-            })
-
         menu_ver.delete(0, "end")
-
-        if not ep_hint or not shot_hint:
-            cur_shot_raw_var.set("")
-            selected_ver_holder["ver"] = ""
-            if not root_in:
-                menu_ver.add_command(label="  📂 第一步：浏览并设置「项目源片根目录」...", command=lambda: _browse_raw_root())
-                menu_ver.add_command(label="  ⚡ 从历史相机路径自动推断「项目源片根目录」", command=lambda: _on_auto_infer_raw_root())
-                menu_ver.add_separator()
-            menu_ver.add_command(label="  (请先在「镜头装配」导入相机或顶部选择母版镜头)", state="disabled")
-            _set_ver_button_label("待导入相机")
-            badge_ver.config(text="● 待导入相机", fg=C_TEXT_MUTED)
-            dist_cm_var.set(f"{fallback_cm:.1f}")
-            _update_ctx_badges("", fallback_cm)
-            last_polled_sig[0] = ("", "", fallback_cm)
-            _populate_frame_preset_menu()
-            _populate_shot_switch_menu()
-            return
-
-        resolved_dir, used_ver, ver_items = pipe.sync_shot_raw_plate_dir(
-            ep=ep_hint, shot=shot_hint, preferred_version=preferred_ver
-        )
         cur_shot_raw_var.set(resolved_dir or "")
 
         if ver_items:
@@ -3827,11 +3243,11 @@ def show_image_plate_distance_dialog():
                 matched_lbl = f"{base_v0} (最新{fc0_str})"
                 matched_raw = ver_items[0]["version"]
             menu_ver.add_separator()
-            menu_ver.add_command(label="  🔄 重新扫描版本目录", command=lambda: _refresh_shot_and_versions(manual_override_shot=manual_shot_override["active"]))
+            menu_ver.add_command(label="  🔄 重新扫描版本目录", command=lambda: _refresh_shot_and_versions(manual_override_shot=manual_shot_override["active"], force_rescan=True))
             menu_ver.add_command(label="  📂 单独指定此镜头其他源片目录...", command=lambda: _browse_single_shot_raw())
             selected_ver_holder["ver"] = matched_raw
             _set_ver_button_label(matched_lbl)
-            badge_ver.config(text=f"● {ep_hint} {shot_hint} · 共 {len(ver_items)} 个版本", fg=C_ACCENT_GREEN)
+            badge_ver.config(text=f"● {ep_snap} {shot_snap} · 共 {len(ver_items)} 个版本", fg=C_ACCENT_GREEN)
         else:
             selected_ver_holder["ver"] = ""
             if resolved_dir and used_ver == "custom":
@@ -3840,8 +3256,8 @@ def show_image_plate_distance_dialog():
                 menu_ver.add_command(label="  📂 重新指定此镜头源片目录...", command=lambda: _browse_single_shot_raw())
                 menu_ver.add_command(label="  📂 设置全局「项目源片根目录」...", command=lambda: _browse_raw_root())
                 _set_ver_button_label("已单独指定目录")
-                badge_ver.config(text=f"● {ep_hint} {shot_hint} · 单镜头指定", fg=C_ACCENT_CYAN)
-            elif not root_in:
+                badge_ver.config(text=f"● {ep_snap} {shot_snap} · 单镜头指定", fg=C_ACCENT_CYAN)
+            elif not root_in_snap:
                 menu_ver.add_command(label="  📂 第一步：浏览并设置「项目源片根目录」...", command=lambda: _browse_raw_root())
                 menu_ver.add_command(label="  ⚡ 尝试从相机路径自动推断源片根目录", command=lambda: _on_auto_infer_raw_root())
                 menu_ver.add_separator()
@@ -3849,14 +3265,83 @@ def show_image_plate_distance_dialog():
                 _set_ver_button_label("未设源片根目录")
                 badge_ver.config(text="● 未设项目源片根目录", fg=C_ACCENT_AMBER)
             else:
-                menu_ver.add_command(label=f"  (根目录下未找到 {ep_hint}/{shot_hint}/vXXX)", state="disabled")
+                menu_ver.add_command(label=f"  (根目录下未找到 {ep_snap}/{shot_snap}/vXXX)", state="disabled")
                 menu_ver.add_separator()
-                menu_ver.add_command(label="  🔄 重新扫描版本目录", command=lambda: _refresh_shot_and_versions(manual_override_shot=manual_shot_override["active"]))
+                menu_ver.add_command(label="  🔄 重新扫描版本目录", command=lambda: _refresh_shot_and_versions(manual_override_shot=manual_shot_override["active"], force_rescan=True))
                 menu_ver.add_command(label="  📂 重新选择项目源片根目录...", command=lambda: _browse_raw_root())
                 menu_ver.add_command(label="  📂 单独指定当前镜头源片目录...", command=lambda: _browse_single_shot_raw())
                 _set_ver_button_label("未检测到版本")
                 badge_ver.config(text="● 未找到对应版本", fg=C_ACCENT_AMBER)
 
+        _populate_frame_preset_menu()
+
+    def _refresh_shot_and_versions(preferred_ver="", manual_override_shot=False, explicit_ep="", explicit_shot="", force_rescan=False):
+        nonlocal ep_hint, shot_hint, shot_key_hint
+        if getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False) or getattr(sys, "_LL_IS_EXECUTING_ACTION", False):
+            return
+
+        if explicit_ep and explicit_shot:
+            manual_shot_override["active"] = True
+            ep_hint = explicit_ep.upper()
+            shot_hint = str(explicit_shot)
+            shot_key_hint = f"{ep_hint}_{shot_hint}"
+            active_seq_name_ref[0] = f"{ep_hint.lower()}_cam{shot_hint}"
+        elif not manual_override_shot:
+            manual_shot_override["active"] = False
+            ep_hint, shot_hint, _, _, cur_seq_now = pipe.get_active_shot_context(require_open_sequence=True)
+            shot_key_hint = f"{ep_hint}_{shot_hint}".upper() if ep_hint and shot_hint else ""
+            active_seq_name_ref[0] = cur_seq_now.get_name() if pipe._is_uobject_valid(cur_seq_now) else ""
+            _last_polled_seq_pkg[0] = cur_seq_now.get_path_name().split('.')[0] if pipe._is_uobject_valid(cur_seq_now) else ""
+            _seq_confirmed_open_in_ue[0] = pipe._is_uobject_valid(cur_seq_now)
+
+        root_in = raw_root_var.get().strip()
+        if root_in:
+            b_root, s_path, p_ver = pipe.normalize_raw_plate_location(root_in)
+            cur_saved = pipe.get_distance_settings()
+            if not s_path:
+                s_path = cur_saved.get("raw_plate_subpath", "")
+            if cur_saved.get("raw_plate_base_root") != b_root or cur_saved.get("raw_plate_subpath") != s_path:
+                pipe.save_distance_settings({
+                    "raw_plate_base_root": b_root,
+                    "raw_plate_subpath": s_path,
+                })
+            if not preferred_ver and p_ver:
+                preferred_ver = p_ver
+        else:
+            cur_saved = pipe.get_distance_settings()
+            if cur_saved.get("raw_plate_base_root") or cur_saved.get("raw_plate_dir_override"):
+                pipe.save_distance_settings({
+                    "raw_plate_base_root": "",
+                    "raw_plate_dir_override": "",
+                })
+
+        if not ep_hint or not shot_hint:
+            _raw_scan_token[0] += 1
+            active_seq_name_ref[0] = ""
+            menu_ver.delete(0, "end")
+            cur_shot_raw_var.set("")
+            selected_ver_holder["ver"] = ""
+            if not root_in:
+                menu_ver.add_command(label="  📂 第一步：浏览并设置「项目源片根目录」...", command=lambda: _browse_raw_root())
+                menu_ver.add_command(label="  ⚡ 从历史相机路径自动推断「项目源片根目录」", command=lambda: _on_auto_infer_raw_root())
+                menu_ver.add_separator()
+            menu_ver.add_command(label="  (请先在 UE Sequencer 打开序列或从顶部选择母版镜头)", state="disabled")
+            _set_ver_button_label("待打开母版序列")
+            badge_ver.config(text="● 待打开母版序列", fg=C_TEXT_MUTED)
+            dist_cm_var.set(f"{fallback_cm:.1f}")
+            _update_ctx_badges("", fallback_cm)
+            if last_polled_sig[0][0] or last_polled_sig[0][1]:
+                _set_log(
+                    f"已同步 · UE 当前未打开任何母版镜头序列（默认底板距离 {fallback_cm:.1f} cm）。\n"
+                    f"请在 UE Sequencer 打开对应序列，或使用顶部【选择母版镜头 ▾】/【拾取UE选中序列】。",
+                    C_ACCENT_CYAN, "● READY", C_ACCENT_GREEN,
+                )
+            last_polled_sig[0] = ("", "", fallback_cm)
+            _populate_frame_preset_menu()
+            _populate_shot_switch_menu()
+            return
+
+        # 立即更新场景底板距离和下拉，不等待网络盘目录扫描
         _, p_fresh = pipe.find_scene_camera_and_plate(shot_hint)
         p_lbl = ""
         d_now = fallback_cm
@@ -3874,9 +3359,28 @@ def show_image_plate_distance_dialog():
         dist_cm_var.set(f"{d_now:.1f}")
         _update_ctx_badges(p_lbl, d_now)
         last_polled_sig[0] = (ep_hint, shot_hint, round(d_now, 1))
-
-        _populate_frame_preset_menu()
         _populate_shot_switch_menu()
+
+        # 后台线程扫描网盘源片版本，主线程 0 冻结
+        _raw_scan_token[0] += 1
+        my_tok = _raw_scan_token[0]
+        ep_snap, shot_snap, pref_snap, root_snap = ep_hint, shot_hint, preferred_ver, root_in
+        badge_ver.config(text=f"● {ep_snap} {shot_snap} · 扫描版本中...", fg=C_ACCENT_CYAN)
+        _set_ver_button_label("扫描版本中...")
+
+        def _bg_raw_scan():
+            resolved_dir, used_ver, ver_items = pipe.sync_shot_raw_plate_dir(
+                ep=ep_snap, shot=shot_snap, preferred_version=pref_snap, force_rescan=force_rescan
+            )
+
+            def _apply_if_latest():
+                if my_tok != _raw_scan_token[0] or not win.winfo_exists():
+                    return
+                _apply_raw_scan_result(ep_snap, shot_snap, root_snap, resolved_dir, used_ver, ver_items)
+
+            _defer_tk_action(_apply_if_latest)
+
+        threading.Thread(target=_bg_raw_scan, daemon=True).start()
 
     def _on_auto_infer_raw_root():
         inferred = pipe.auto_infer_raw_plate_root_from_fbx()
@@ -3886,13 +3390,17 @@ def show_image_plate_distance_dialog():
                 "raw_plate_dir_override": inferred,
                 "raw_plate_base_root": inferred,
             })
-            _refresh_shot_and_versions(manual_override_shot=manual_shot_override["active"])
+            _refresh_shot_and_versions(manual_override_shot=manual_shot_override["active"], force_rescan=True)
             _set_log(f"✅ 已自动探测并绑定项目源片根目录: {inferred}", C_ACCENT_GREEN, "● INFERRED", C_ACCENT_GREEN)
         else:
             _set_log("⚠️ 未能自动探测到同结构的其他盘符源片根目录，请点击「浏览目录...」手动指定一次。", C_ACCENT_AMBER, "● NOT FOUND", C_ACCENT_AMBER)
 
     def _browse_raw_root():
-        d = filedialog.askdirectory(parent=win, title="选择项目未抠像源片根目录 (如 W:/.../shot/wgzqz 或任意镜头目录)")
+        d = tk_ui_kit.ask_directory_safe(
+            parent=win,
+            title="选择项目未抠像源片根目录 (如 W:/.../shot/wgzqz 或任意镜头目录)",
+            initialdir=raw_root_var.get().strip(),
+        )
         if d:
             clean_d = d.replace('\\', '/')
             b_root, s_path, p_ver = pipe.normalize_raw_plate_location(clean_d)
@@ -3902,10 +3410,14 @@ def show_image_plate_distance_dialog():
                 "raw_plate_base_root": b_root,
                 "raw_plate_subpath": s_path,
             })
-            _refresh_shot_and_versions(preferred_ver=p_ver, manual_override_shot=manual_shot_override["active"])
+            _refresh_shot_and_versions(preferred_ver=p_ver, manual_override_shot=manual_shot_override["active"], force_rescan=True)
 
     def _browse_single_shot_raw():
-        d = filedialog.askdirectory(parent=win, title="单独指定当前镜头的未抠像源片序列文件夹")
+        d = tk_ui_kit.ask_directory_safe(
+            parent=win,
+            title="单独指定当前镜头的未抠像源片序列文件夹",
+            initialdir=cur_shot_raw_var.get().strip() or raw_root_var.get().strip(),
+        )
         if d:
             clean_d = d.replace('\\', '/')
             cur_shot_raw_var.set(clean_d)
@@ -3924,11 +3436,13 @@ def show_image_plate_distance_dialog():
                 if p_ver:
                     cfg.setdefault("shot_raw_version_map", {})[shot_key_hint] = p_ver
                 pipe.save_config(cfg)
-            _refresh_shot_and_versions(preferred_ver=p_ver, manual_override_shot=manual_shot_override["active"])
+            _refresh_shot_and_versions(preferred_ver=p_ver, manual_override_shot=manual_shot_override["active"], force_rescan=True)
 
     def _clear_raw_root():
         raw_root_var.set("")
         cur_shot_raw_var.set("")
+        with get_runtime_state().raw_scan_lock:
+            _RAW_VERSION_CACHE.clear()
         pipe.save_distance_settings({
             "raw_plate_dir_override": "",
             "raw_plate_base_root": "",
@@ -3939,26 +3453,29 @@ def show_image_plate_distance_dialog():
         cfg["shot_raw_explicit_map"] = {}
         cfg["shot_raw_version_map"] = {}
         pipe.save_config(cfg)
-        _refresh_shot_and_versions(manual_override_shot=manual_shot_override["active"])
+        _refresh_shot_and_versions(manual_override_shot=manual_shot_override["active"], force_rescan=True)
         _set_log(f"已清空全部未抠像源片目录与版本记忆，后续将安全使用底层默认距离 ({fallback_cm:.1f} cm)。", C_TEXT_MUTED, "● CLEARED", C_TEXT_MUTED)
 
     def _browse_py():
-        p = filedialog.askopenfilename(parent=win, title="选择装有 depth_pro 的 python.exe", filetypes=[("Python 解释器", "python.exe"), ("所有文件", "*.*")])
+        p = tk_ui_kit.ask_openfilename_safe(
+            parent=win,
+            title="选择装有 depth_pro 的 python.exe",
+            filetypes=[("Python 解释器", "python.exe"), ("所有文件", "*.*")],
+            initialdir=os.path.dirname(py_exe_var.get().strip()) if py_exe_var.get().strip() else "",
+        )
         if p:
             py_exe_var.set(p.replace('\\', '/'))
             env_status_lbl.config(text="● 引擎已就绪 (常驻加速)", fg=C_ACCENT_GREEN)
 
     def _browse_ckpt():
-        p = filedialog.askopenfilename(parent=win, title="选择 depth_pro.pt 权重文件", filetypes=[("PyTorch 权重", "*.pt *.pth"), ("所有文件", "*.*")])
+        p = tk_ui_kit.ask_openfilename_safe(
+            parent=win,
+            title="选择 depth_pro.pt 权重文件",
+            filetypes=[("PyTorch 权重", "*.pt *.pth"), ("所有文件", "*.*")],
+            initialdir=os.path.dirname(ckpt_var.get().strip()) if ckpt_var.get().strip() else "",
+        )
         if p:
             ckpt_var.set(p.replace('\\', '/'))
-
-    btn_bar = tk.Frame(
-        win, bg=C_DOCK_BG,
-        highlightbackground=C_CARD_BORDER, highlightcolor=C_CARD_BORDER, highlightthickness=1,
-        padx=12, pady=8
-    )
-    btn_bar.pack(fill="x", padx=14, pady=(5, 4))
 
     def _save_ui_settings():
         raw_d_txt = dist_cm_var.get().strip()
@@ -4007,7 +3524,7 @@ def show_image_plate_distance_dialog():
 
     def _on_remeasure_ai_now():
         if not shot_hint:
-            _set_log("⚠️ 当前尚未导入任何相机或选择镜头，请先导入相机后再执行 AI 测距！", "#F87171", "● NO SHOT", C_ACCENT_RED)
+            _set_log("⚠️ 当前尚未打开任何母版镜头序列，请先在 UE Sequencer 打开序列或从顶部选择镜头！", "#F87171", "● NO SHOT", C_ACCENT_RED)
             return
         _, _, f_off, sel_ver = _save_ui_settings()
         ver_note = f" [版本 {sel_ver}]" if sel_ver else ""
@@ -4038,7 +3555,11 @@ def show_image_plate_distance_dialog():
                 pass
 
         started, start_msg = pipe.remeasure_and_apply_scene_plate(
-            frame_offset=f_off, preferred_version=sel_ver, async_callback=_on_async_done
+            frame_offset=f_off,
+            preferred_version=sel_ver,
+            async_callback=_on_async_done,
+            explicit_ep=ep_hint,
+            explicit_shot=shot_hint,
         )
         if not started:
             _handle_plate_distance_failure(pipe, shot_hint, shot_key_hint, start_msg, on_complete_cb=_on_async_done)
@@ -4116,16 +3637,9 @@ def show_image_plate_distance_dialog():
 
     _build_command_pod(
         btn_bar, "STEP 03  //  RESET DEFAULT",
-        f"3. 恢复默认底板距离",
+        "3. 恢复默认底板距离",
         _on_reset_default_now, "#FBBF24", "#D97706", "#F59E0B", (5, 0)
     )
-
-    footer_bar = tk.Frame(
-        win, bg=C_DOCK_BG,
-        highlightbackground="#202530", highlightcolor="#202530", highlightthickness=1,
-        padx=14, pady=6
-    )
-    footer_bar.pack(fill="x", padx=14, pady=(2, 10))
 
     tk.Label(
         footer_bar, text="AUTHOR", fg="#0E1015", bg=C_ACCENT_AMBER,
@@ -4151,7 +3665,11 @@ def show_image_plate_distance_dialog():
             win.clipboard_append(email_addr)
             if email_lbl_ref[0]:
                 email_lbl_ref[0].config(text=f"✓ 已复制: {email_addr}")
-                win.after(2000, lambda: email_lbl_ref[0].config(text=email_addr) if email_lbl_ref[0].winfo_exists() else None)
+                tk_ui_kit.schedule_ui_timer(
+                    "plate_email_reset",
+                    2.0,
+                    lambda: email_lbl_ref[0].config(text=email_addr) if (email_lbl_ref[0] and email_lbl_ref[0].winfo_exists()) else None,
+                )
         except Exception:
             pass
         try:
@@ -4176,14 +3694,16 @@ def show_image_plate_distance_dialog():
     win.update_idletasks()
     _enable_windows_dark_titlebar_and_pure_icon(win, set_icon=False)
 
-    req_w = max(980, win.winfo_reqwidth() + 24)
-    req_h = win.winfo_reqheight() + 14
     scr_w = win.winfo_screenwidth()
     scr_h = win.winfo_screenheight()
+    max_w = max(920, scr_w - 40)
+    max_h = max(560, scr_h - 60)
+    req_w = min(max(1040, win.winfo_reqwidth() + 24), max_w)
+    req_h = min(win.winfo_reqheight() + 18, max_h)
     pos_x = max(10, int((scr_w - req_w) / 2))
     pos_y = max(10, int((scr_h - req_h) / 2))
     win.geometry(f"{req_w}x{req_h}+{pos_x}+{pos_y}")
-    win.minsize(req_w, req_h)
+    win.minsize(min(960, max_w), min(580, max_h))
 
     win.deiconify()
     try:
@@ -4225,16 +3745,30 @@ def show_image_plate_distance_dialog():
 
     sys._LL_PLATE_DIST_REFRESH_CB = _external_live_refresh_hook
 
-    _last_poll_t = [0.0]
-
-    def _auto_poll_live_shot_context():
+    def _auto_poll_live_shot_context(force_clear_if_none=False):
+        nonlocal ep_hint, shot_hint, shot_key_hint
         if getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False) or getattr(sys, "_LL_IS_EXECUTING_ACTION", False):
             return
         try:
-            cur_seq = unreal.LevelSequenceEditorBlueprintLibrary.get_current_level_sequence()
+            cur_seq = ue_helpers.get_open_level_sequence_in_editor()
             seq_pkg_now = cur_seq.get_path_name().split('.')[0] if pipe._is_uobject_valid(cur_seq) else ""
-            if seq_pkg_now != _last_polled_seq_pkg[0]:
-                _last_polled_seq_pkg[0] = seq_pkg_now
+            if seq_pkg_now:
+                _seq_confirmed_open_in_ue[0] = True
+                if seq_pkg_now != _last_polled_seq_pkg[0]:
+                    _last_polled_seq_pkg[0] = seq_pkg_now
+                    active_seq_name_ref[0] = cur_seq.get_name()
+                    manual_shot_override["active"] = False
+                    _refresh_shot_and_versions(manual_override_shot=False)
+            elif (
+                (_last_polled_seq_pkg[0] or shot_hint or ep_hint)
+                and (_seq_confirmed_open_in_ue[0] or force_clear_if_none or not manual_shot_override["active"])
+            ):
+                ep_hint = ""
+                shot_hint = ""
+                shot_key_hint = ""
+                active_seq_name_ref[0] = ""
+                _last_polled_seq_pkg[0] = ""
+                _seq_confirmed_open_in_ue[0] = False
                 manual_shot_override["active"] = False
                 _refresh_shot_and_versions(manual_override_shot=False)
         except Exception:
@@ -4246,74 +3780,14 @@ def show_image_plate_distance_dialog():
         topmost_var, seq_filter_var
     )
 
-    def _tick_pump(delta_time):
-        import gc
-        if (getattr(sys, "_LL_TK_PUMPING_LOCK", False)
-                or getattr(sys, "_LL_IS_EXECUTING_ACTION", False)
-                or getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False)
-                or getattr(sys, "_LL_OPENING_RENDER_PANEL", False)):
-            return
-        cur_win = getattr(sys, "_LL_PLATE_DIST_WIN", None)
-        cur_tick = getattr(sys, "_LL_DIST_SLATE_TICK_HANDLE", None)
-        if cur_win is None:
-            if cur_tick is not None:
-                try:
-                    unreal.unregister_slate_post_tick_callback(cur_tick)
-                except Exception:
-                    pass
-                sys._LL_DIST_SLATE_TICK_HANDLE = None
-            return
+    def _register_this_panel():
+        tk_ui_kit.register_panel(
+            "plate_dist", win, on_poll=_auto_poll_live_shot_context, poll_interval_fn=lambda: 0.5
+        )
 
-        # 关键：在设置 _LL_TK_PUMPING_LOCK = True 之前执行延迟队列动作，
-        # 确保点击「渲染分层面板 ↗」或按钮动作不会被 _LL_TK_PUMPING_LOCK 拦截死锁！
-        _flush_deferred_tk_actions()
-
-        if (getattr(sys, "_LL_IS_EXECUTING_ACTION", False)
-                or getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False)
-                or getattr(sys, "_LL_OPENING_RENDER_PANEL", False)):
-            return
-
-        sys._LL_TK_PUMPING_LOCK = True
-        gc_was_enabled = gc.isenabled()
-        if gc_was_enabled:
-            gc.disable()
-        try:
-            if cur_win.winfo_exists():
-                win_state = cur_win.state()
-                if win_state != "normal":
-                    if not getattr(cur_win, "_ll_was_minimized", False):
-                        cur_win._ll_was_minimized = True
-                        _set_win32_alpha_fast(cur_win, 0)
-                        cur_win.update_idletasks()
-                else:
-                    if getattr(cur_win, "_ll_was_minimized", False):
-                        _restore_tk_window_smoothly(cur_win)
-                    now_t = time.time()
-                    if now_t - _last_poll_t[0] >= 0.5:
-                        _last_poll_t[0] = now_t
-                        _auto_poll_live_shot_context()
-                    render_win = getattr(sys, "_LL_RENDER_TK_WIN", None)
-                    render_active = False
-                    if render_win is not None:
-                        try:
-                            render_active = bool(render_win.winfo_exists() and render_win.state() == "normal")
-                        except Exception:
-                            render_active = False
-                    if not render_active:
-                        cur_win.update_idletasks()
-                        cur_win.update()
-            else:
-                sys._LL_PLATE_DIST_WIN = None
-        except Exception:
-            sys._LL_PLATE_DIST_WIN = None
-        finally:
-            if gc_was_enabled:
-                gc.enable()
-            sys._LL_TK_PUMPING_LOCK = False
-
-    win._ll_tick_pump_fn = _tick_pump
+    win._ll_register_panel_fn = _register_this_panel
     win._ll_poll_shot_fn = _auto_poll_live_shot_context
-    sys._LL_DIST_SLATE_TICK_HANDLE = unreal.register_slate_post_tick_callback(_tick_pump)
+    _register_this_panel()
 
 
 # =============================================================================
@@ -4433,20 +3907,21 @@ def browse_and_fill_ui_directly(widget_path):
         _defer_tk_action(lambda: browse_and_fill_ui_directly(widget_path))
         return
 
-    from tkinter import filedialog
-
     _remember_euw_widget_path(widget_path)
     widget_obj = unreal.find_object(None, widget_path) if widget_path else None
     if _is_valid_live_euw_instance(widget_obj):
         sys._LL_CACHED_EUW_WIDGET_OBJ = widget_obj
 
+    pipeline = UECamWorkflowPipeline()
+    last_fbx = str(pipeline.load_config().get("last_fbx_path", "")).strip()
     sys._LL_IS_EXECUTING_WORKFLOW = True
     try:
         master_root, _ = _acquire_single_tk_master_root()
-        file_path = filedialog.askopenfilename(
+        file_path = tk_ui_kit.ask_openfilename_safe(
             parent=master_root,
             title="选择 Maya 导出的相机 FBX 文件",
-            filetypes=[("FBX 镜头文件", "*.fbx"), ("所有文件", "*.*")]
+            filetypes=[("FBX 镜头文件", "*.fbx"), ("所有文件", "*.*")],
+            initialdir=os.path.dirname(last_fbx) if last_fbx else "",
         )
     finally:
         sys._LL_IS_EXECUTING_WORKFLOW = False
@@ -4500,14 +3975,13 @@ def browse_bg_sequence_directory(widget_path):
         _defer_tk_action(lambda: browse_bg_sequence_directory(widget_path))
         return
 
-    from tkinter import filedialog
-
     _remember_euw_widget_path(widget_path)
     sys._LL_IS_EXECUTING_WORKFLOW = True
     try:
-        _acquire_single_tk_master_root()
-        folder_selected = filedialog.askdirectory(
-            title="选择实拍背景图片序列所在文件夹 (可选，留空则自动检测)"
+        master_root, _ = _acquire_single_tk_master_root()
+        folder_selected = tk_ui_kit.ask_directory_safe(
+            parent=master_root,
+            title="选择实拍背景图片序列所在文件夹 (可选，留空则自动检测)",
         )
     finally:
         sys._LL_IS_EXECUTING_WORKFLOW = False
