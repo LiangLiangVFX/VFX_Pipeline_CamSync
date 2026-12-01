@@ -25,11 +25,11 @@
 
 针对传统影视制作中跨软件协同配置繁琐、实拍底板透视深度难对齐、灯光雾效拆层易出错、多镜头批量渲染易串路径等痛点，本套工具在三大 DCC 软件端均实现了**零门槛自动化部署**（Maya 视口拖拽安装、UE5 独立插件包、Nuke 双击一键安装），并通过统一的镜头目录规范将**五大核心生产环节**彻底打通：
 
-1. **Maya 端 (`LiangLiangCamExporter`)**：拖拽 `dragDropInstaller.mel` 至视口即可自动生成工具架按钮。一站式完成厘米级人偶比例校对、原地轴心缩放、世界零点重定向、纯净相机烘焙与 `1001 -> 0001` 帧平移导出。
+1. **Maya 端 (`LiangLiangCamExporter`)**：拖拽 `dragDropInstaller.mel` 至视口即可在中/英文界面自动生成工具架按钮。一站式完成厘米级人偶比例校对、40fps 实时反馈原地缩放与单步 `Ctrl+Z` 撤销、点击外区自动清焦点、世界零点重定向、纯净相机烘焙与 `1001 -> 0001` 帧平移导出。
 2. **Nuke 前置端 (`实拍预处理 + 三大 SOTA AI 抠像引擎`)**：一键构建实拍 LogC/sRGB 预处理网络，无缝调度配套算力仓 **[AI_VFX_Pipeline_Suite](https://github.com/LiangLiangVFX/AI_VFX_Pipeline_Suite)** 中的 **BiRefNet (2K高清万物)**、**MatAnyone 2 (CVPR 2026)** 与 **SAM2Matting (ECCV 2026)** 生成发丝级透明底板 `bg_{shot}_####.png` 供 UE 对位。
 3. **UE 5.3/5.4 镜头装配与 AI 测距端 (`LiangLiangUECamWorkflow`)**：插件化封装，一键解析 FBX 元数据，自动构建定序器（Level Sequence）、`Shot_Root` 绑定、全局共享 `ImagePlate` 实拍背景轨道以及自动开启 **Nanite** 的静态参考简模；内置 **AI Depth Pro 实拍人物透视测距与深度校准中心**，基于未抠像源片与相机真实内参自动测算人物物理深度并实时同步 `ImagePlate` 距离。
 4. **UE 5.3/5.4 分层裂变与 MRQ 调度端 (`LiangLiangUERenderLayer v5.8 Studio Pro`)**：内置定序器实时播控台与一键锁定相机（Pilot），一键完成主关卡灯光/雾气子关卡自动拆分归类（0 卡顿跳过静态场景模型），支持**单层快速**与**多层全拆分（`env / key / sky / fill / heightfog / fog / emiss / ID_actor / ID_material`）**双模式序列裂变、纯净 `CVarPresets` 雾气控制台变量注入、多镜头 100% 独立路径隔离的 MRQ 批量队列调度，以及**每个镜头渲染完成即刻自动弹出对应输出目录**。
-5. **Nuke 后置端 (`UE 分层自动预合成与 ID 拆层`)**：自动嗅探 UE 最新发布版本（`publish/vXXX/render`），自适应构建单层或多层灯光（`plus`）/雾效（`screen`）预合成主干、AI 前景自动汇合（`Merge_Comp_Over`）以及 `WorldDepth / WorldNormal / WorldPos / Cryptomatte` 通道拆解网。
+5. **Nuke 后置端 (`UE 分层自动预合成与版本同步`)**：自动嗅探 UE 最新发布版本（`publish/vXXX/render`），自适应构建单层或多层灯光（`plus`）/雾效（`screen`）预合成主干、AI 前景自动汇合（`Merge_Comp_Over`）以及 `WorldDepth / WorldNormal / WorldPos / Cryptomatte` 通道拆解网；支持打开工程自动检测 UE 新版本，并通过 `更新UE渲染版本` 仅无损刷新匹配 `Read` 节点的 `file` 路径（兼容多层灯光与 ID 通道）。
 
 ---
 
@@ -70,6 +70,7 @@
                                           │ • 单/多层灯光(Plus)与雾效(Screen)合成 │
                                           │ • AI 发丝前景自动连入 Merge_Comp_Over │
                                           │ • WorldDepth/Normal/Pos & Crypto 拆层│
+                                          │ • 自检与一键无损更新 UE 多层渲染版本 │
                                           │ • HorizonWriteNode 输出最终预览 MOV   │
                                           └──────────────────────────────────────┘
 ```
@@ -79,16 +80,16 @@
 ## 🚀 极速安装指南 (Zero-Config Installation)
 
 ### 1. Maya 端：直接拖拽自动安装 (`dragDropInstaller.mel`)
-1. 打开 Autodesk Maya，在资源管理器中按住 **`dragDropInstaller.mel`** 直接**拖拽并释放到 Maya 3D 视口中**。
-2. 脚本将自动将 `LiangLiangCamExporter.py` 与 `SM_Pose.fbx` 部署至 `userScriptDir`，将 `icon.png` 部署至 `userPrefDir/icons/`，并在顶部工具架创建 **`[LiangLiangArtist]`** 专属标签页与 **`UE_Cam`** 启动图标。
+1. 打开 Autodesk Maya（全面兼容中文与英文界面），在资源管理器中按住 **`dragDropInstaller.mel`** 直接**拖拽并释放到 Maya 3D 视口中**。
+2. 脚本将自动把 `LiangLiangCamExporter.py` 与 `SM_Pose.fbx` 部署至 `userScriptDir`，将 `icon.png` 部署至 `userPrefDir/icons/`，并在顶部工具架创建 **`[LiangLiangArtist]`** 专属标签页与 **`UE_Cam`** 启动图标。
 
 ### 2. Unreal Engine 5.3 / 5.4 端：独立插件化部署 (`Plugin`)
-1. 将仓库中的 UE 插件文件夹复制到 UE 工程根目录下的 **`Plugins/`** 文件夹中。
-2. 启动 UE 工程（确保已开启官方内置的 `Python Editor Script Plugin`、`Sequencer Scripting`、`Image Plate`、`Movie Render Queue`、`Movie Render Queue Additional Render Passes` 与 `Console Variables Editor` 插件）。
-3. 通过顶部插件工具栏即可一键唤起 **镜头资产全自动装配面板 (`LiangLiangUECamWorkflow`)**、**实拍人物透视测距与深度校准中心 (`Depth Pro Studio`)** 以及 **分层裂变及 MRQ 自动化调度中心 (`LiangLiangUERenderLayer`)**。
+1. 将仓库中的 UE 插件文件夹 `Unreal/CamProject/Plugins/CamWorkflowTools/` 复制到 UE 工程根目录下的 **`Plugins/`** 文件夹中。
+2. 启动 UE 工程（`CamWorkflowTools.uplugin` 依赖 `PythonScriptPlugin`、`EditorScriptingUtilities`、`SequencerScripting`、`LevelSequenceEditor`、`MovieRenderPipeline`、`AppleProResMedia`、`ImagePlate` 与 `ConsoleVariables` 等官方插件）。
+3. 通过顶部工具栏 **`[镜头装配]`** 按钮即可一键唤起 **镜头资产全自动装配面板 (`EUW_UECamImporter`)**，并在面板内统一调用 **实拍人物透视测距与深度校准中心 (`Depth Pro Studio`)** 与 **分层裂变及 MRQ 自动化调度中心 (`LiangLiangUERenderLayer`)**。
 
-### 3. Nuke 端：双击一键安装 (`一键安装(双击运行).bat`)
-1. 进入 `Nuke/NukeWorkflowTool/` 目录，双击运行 **`一键安装(双击运行).bat`**，自动完成 Nuke 双栏菜单与图标部署。
+### 3. Nuke 端：双击一键安装与热重载 (`一键安装(双击运行).bat`)
+1. 进入 `Nuke/NukeWorkflowTool/` 目录，双击运行 **`一键安装(双击运行).bat`**，自动完成 Nuke 双栏菜单与图标部署；后续代码更新可直接在 Nuke 菜单点击 **`重新载入管线脚本`** 免重启实时生效。
 2. **关联 AI 算力后端**：克隆 **[AI_VFX_Pipeline_Suite](https://github.com/LiangLiangVFX/AI_VFX_Pipeline_Suite)**，解压其 Releases 环境包后双击 `一键注册AI引擎环境(双击运行).bat`，Nuke 与 UE5 即可自动桥接三大 AI 抠像引擎与 Apple Depth Pro 深度测距引擎。
 
 ---
@@ -98,9 +99,9 @@
 ### 一、 Autodesk Maya：镜头标准化交付工具 (`LiangLiangCamExporter.py`)
 
 * **工程元数据与路径嗅探**：自动解析集数（保留原始大小写）与镜头号，向上 6 层目录智能回溯嗅探 `ue/workarea` 规范目录。
-* **厘米级比例对准与原地缩放**：一键加载 `SM_Pose.fbx` 标准参考人偶，选中跟踪参考物即可自动吸附脚底中心并对齐缩放组轴心（`UE_Interactive_Scale_Pivot_Grp`），支持 `1x`、`100x` 及滑块无极原地缩放，自动将相机 `farClipPlane` 设为 `10,000,000` 防止视口裁切。
+* **厘米级比例对准与实时原地缩放**：一键加载 `SM_Pose.fbx` 标准参考人偶，选中跟踪参考物即可自动吸附脚底中心并对齐缩放组轴心（`UE_Interactive_Scale_Pivot_Grp`），`100x` 对齐时自动按倍率补偿参考物世界位置；支持 `1x`、`100x` 与默认 `1~500` 滑块实时原地缩放，拖拽过程采用防重入保护与约 40fps 节流局部视口刷新（`currentView=True`）及尾帧补刷，同步更新倍率徽章与状态反馈，拖拽期间挂起 Undo 并在松手后提交为单步 `Ctrl+Z` 撤销块；支持安全重新打组（保留原有子物体防误删）、自动将相机 `farClipPlane` 设为 `10,000,000` 防止视口裁切，并通过 `PySide6`/`PySide2` 全局事件过滤器在点击输入框以外区域时自动清除输入光标焦点。
 * **虚幻空间坐标重定向**：提供 **🧭 相机首帧水平归零**、**📍 选中目标对准零点** 与 **↩️ 还原原始世界坐标** 三大功能，彻底解决进 UE 后离世界原点过远导致的精度抖动。
-* **纯净相机烘焙与动/定焦判别**：逐帧烘焙世界坐标并严格过滤非 `Translate/Rotate` 通道（锁定 `scale=1.0`）；自动判别真变焦与定焦镜头；导出 `cam{shot}_{plate_start}_{plate_end}.fbx` 时自动将内部动画平移至 `1 ~ duration` 帧以对齐 UE `0001` 帧，并支持同步导出 `{shot}_model_ref.fbx` 简模。
+* **纯净相机烘焙与加固导出**：记录导出前选择快照并按精确前缀过滤相机，支持在未预先打组情况下依然按当前缩放倍率导出；逐帧烘焙世界坐标并过滤非 `Translate/Rotate` 通道（锁定 `scale=1.0`），自动判别真变焦与定焦镜头并在结束后清理临时烘焙节点与恢复源相机锁定状态；导出 `cam{shot}_{plate_start}_{plate_end}.fbx` 时将内部动画平移至 `1 ~ duration` 帧以对齐 UE `0001` 帧，支持同步导出 `{shot}_model_ref.fbx` 简模、`cmds.fileDialog2` 安全选路及完成后一键定位导出文件夹。
 
 ---
 
@@ -200,6 +201,11 @@
        [模版由脚本自动生成 v1.0.0] (动态计算所有背板最大底边，统一放置在最下方且绝不重叠)
 ```
 
+#### UE 渲染版本自动检测与一键无损更新
+
+* **打开工程自动检测 (`onScriptLoad`)**：加载 `.nk` 工程后后台异步扫描对应镜头 `ue/publish` 目录，若已处于最新版本则静默跳过，检测到更高 `vXXX` 发布版本时自动弹窗提醒切换。
+* **多层 & ID 通道精准路径同步 (`更新UE渲染版本`)**：提供现代深色 `PySide6`/`PySide2` 对话框（含无 Qt 环境 `PythonPanel` 回退），内置 `Shot` 徽章、`当前版本 -> 目标版本 | 最新版本` 指标卡与 4px 强调条预览卡片；底层采用 `os.scandir` + 64 字节 EXR 头极速扫描、惰性缓存与 4 层递归目录匹配，按 `Actor_ID`、`Material_ID` 及单/多层灯光雾效通道精准对应，**仅刷新匹配 `Read` 节点的 `file` 路径**，完全保留 `HorizonWriteNode`、`Grade`、`TimeOffset`、`Cryptomatte` 等下游节点结构与手调参数。
+
 #### Nuke 菜单功能与三大 AI 引擎选型表
 
 | 菜单项名称 | 绑定图标 | 适用场景与核心调参建议 |
@@ -209,8 +215,9 @@
 | **3. [AI] MatAnyone 2 发丝级目标锁定抠像 (CVPR 2026)** | `Tracker.png` | **人像发丝特写主力**：常规人像保持默认（`Warmup=10, Erode/Dilate=10`）；迎风蓬松乱发可将半径调至 `15~25`；细长道具调小至 `3~5` |
 | **4. [AI] SAM2Matting 万物发丝级跟踪抠像 (ECCV 2026)** | `Cryptomatte.png` | **复杂动作/遮挡/非人道具主力**：默认采用 `SAM2.1_Base+` 规格；模式 5 下支持画粗略 Roto 圈触发 SAM 2.1 原生框选自动贴边 |
 | **5. UE渲染分层自动预合成与ID拆层** | `Shuffle.png` | 构建模块 3 & 4：无缝读取 `LiangLiangUERenderLayer` 渲染输出的单/多层灯光(`plus`)、自发光(`emiss`)与雾效(`screen`)序列，自动构建 World AOV 拆层与 Cryptomatte |
-| **6. 打开当前工程所在文件夹** | `Read.png` | **一键工程定位**：在 Windows 资源管理器或 macOS Finder 中直接打开当前工程目录并自动高亮选中 `.nk` 文件 |
-| **7. 重新载入管线脚本** | `Refresh.png` | **一键全量热重载**：免重启 Nuke 即时刷新后端代码与双栏菜单 |
+| **6. 更新UE渲染版本** | `Switch.png` | **单/多层渲染版本无损切换**：极速扫描 `ue/publish/vXXX`，仅修改已匹配灯光/雾效、`Actor_ID` 与 `Material_ID` 的 `Read['file']` 路径，不破坏下游节点与调色 |
+| **7. 打开当前工程所在文件夹** | `Read.png` | **一键工程定位**：在 Windows 资源管理器或 macOS Finder 中直接打开当前工程目录并自动高亮选中 `.nk` 文件 |
+| **8. 重新载入管线脚本** | `Refresh.png` | **一键全量热重载**：锁定 `_LL_MENU_FILE` 与 `_LL_PLUGIN_DIR` 并同步 `__main__` 命名空间与模块缓存，免重启 Nuke 即时生效最新代码与菜单回调 |
 
 *(注：在 `MatAnyone 2`、`SAM2Matting` 与 `BiRefNet` 面板中选择 **“直接导回已生成的序列”**，可在 0.1 秒内无损切换不同引擎算好的 Alpha 序列并自动重新挂载 `Write_Final_PNG`、`Merge_Comp_Over` 与 `Viewer1`。)*
 
