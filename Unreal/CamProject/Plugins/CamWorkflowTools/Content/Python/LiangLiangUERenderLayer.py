@@ -1470,34 +1470,14 @@ class UERenderLayerPipeline(object):
         all_dirs = [d for d, _ in groups] or mrq_monitor.extract_all_output_dirs_from_active_queue(only_enabled=True, mrq_sub=self.mrq_sub)
         out_dir = all_dirs[-1] if all_dirs else ""
         ensure_mrq_render_finish_monitor_active(out_dir)
-        mrq_monitor.begin_render_session(groups=groups, detected_dirs=all_dirs)
+        mrq_monitor.begin_render_session(groups=groups, detected_dirs=all_dirs, pending_launch=True)
 
         try:
             executor = self.mrq_sub.render_queue_with_executor(unreal.MoviePipelinePIEExecutor)
-            if executor:
-                if hasattr(executor, "on_individual_job_finished_delegate"):
-                    def _on_single_job_done(job_obj, success):
-                        try:
-                            mrq_monitor.record_individual_job_finished(job_obj, success=success, tag="RenderLayer")
-                        except Exception as exc:
-                            log_warn("RenderLayer", f"单 Job 完成回调提示: {exc}")
-
-                    try:
-                        executor.on_individual_job_finished_delegate.add_callable(_on_single_job_done)
-                    except Exception as exc:
-                        log_warn("RenderLayer", f"绑定单 Job 完成委托提示: {exc}")
-
-                if hasattr(executor, "on_executor_finished_delegate"):
-                    def _on_exec_done(exec_obj, success):
-                        try:
-                            mrq_monitor.record_executor_finished(success=bool(success), tag="RenderLayer")
-                        except Exception as exc:
-                            log_warn("RenderLayer", f"队列渲染完成回调提示: {exc}")
-
-                    try:
-                        executor.on_executor_finished_delegate.add_callable(_on_exec_done)
-                    except Exception as exc:
-                        log_warn("RenderLayer", f"绑定队列完成委托提示: {exc}")
+            if not executor:
+                mrq_monitor.abort_pending_launch(tag="RenderLayer")
+                return False, "未能启动 Movie Render Queue 执行器，请检查当前队列或关卡状态。"
+            mrq_monitor.bind_executor_callbacks(executor, tag="RenderLayer")
             return True, "已成功启动 Movie Render Queue 本地渲染！每个镜头的全部分层渲染完成后将自动弹出对应的输出文件夹。"
         except Exception as exc:
             mrq_monitor.finish_render_session(tag="RenderLayer", executor_success=False)
@@ -3906,7 +3886,7 @@ def _open_layer_audit_and_patch_dialog(
 
             tk_ui_kit.defer_tk_action(_apply)
 
-        threading.Thread(target=_bg, daemon=True).start()
+        tk_ui_kit.spawn_bg_ui_worker(_bg, name="LL_AuditScan")
 
     def _on_pick_audit_dir():
         chosen = tk_ui_kit.ask_directory_safe(
@@ -4407,7 +4387,7 @@ def _open_batch_enqueue_dialog(
     dlg.protocol("WM_DELETE_WINDOW", _close_batch)
     dlg.bind("<Escape>", lambda e: _close_batch())
     _show_cloaked_subdialog(dlg, min_w=980, min_h=640, parent_win=parent_win)
-    threading.Thread(target=_bg_probe_batch_versions, daemon=True).start()
+    tk_ui_kit.spawn_bg_ui_worker(_bg_probe_batch_versions, name="LL_BatchVersionProbe")
 
 
 # =========================================================================
@@ -4428,6 +4408,7 @@ def show_render_layer_dialog():
     except Exception:
         pass
 
+    tk_ui_kit.ensure_unified_tick_pump_active()
     existing_win = getattr(sys, "_LL_RENDER_TK_WIN", None)
     existing_ver = getattr(sys, "_LL_RENDER_WIN_VER", "")
     if existing_win is not None and existing_ver == TOOL_VERSION_TAG:
@@ -4672,7 +4653,7 @@ def show_render_layer_dialog():
 
             tk_ui_kit.defer_tk_action(_apply_if_latest)
 
-        threading.Thread(target=_bg_scan, daemon=True).start()
+        tk_ui_kit.spawn_bg_ui_worker(_bg_scan, name="LL_RenderVersionScan")
 
     def _sync_shot_linked_output_path(seq_obj, prompt_if_missing=False):
         lbl_badge = ui_refs.get("lbl_link_badge")

@@ -48,13 +48,19 @@ class PipelineRuntimeState(object):
         self.mrq_failed_dirs = set()
         self.mrq_succeeded_dirs = set()
         self.mrq_executor_success = None
+        self.mrq_launch_pending_until = 0.0
+        self.mrq_session_start_wall_ts = 0.0
+        self.mrq_active_executor = None
+        self.mrq_bound_executor_id = 0
+        self.mrq_active_delegate_callables = []
         self.mrq_last_render_out_dir = ""
         self.mrq_last_render_out_dirs = []
         self.mrq_session_finished_callbacks = {}
 
-        # UI 定时器与最后一次有效目录记忆
+        # UI 定时器、后台异步任务计数与最后一次有效目录记忆
         self.ui_timers = {}
         self.ui_panels = {}
+        self.bg_ui_jobs_inflight = 0
         self.last_dialog_dir = ""
 
     def sync_to_sys(self):
@@ -83,4 +89,16 @@ def get_runtime_state():
         if isinstance(old_last_dirs, list):
             state.mrq_last_render_out_dirs = list(old_last_dirs)
         sys._LL_PIPELINE_RUNTIME_STATE = state
+    else:
+        for attr_name, default_val in (
+            ("bg_ui_jobs_inflight", 0),
+            ("mrq_launch_pending_until", 0.0),
+            ("mrq_session_start_wall_ts", 0.0),
+            ("mrq_active_executor", None),
+            ("mrq_bound_executor_id", 0),
+        ):
+            if not hasattr(state, attr_name):
+                setattr(state, attr_name, default_val)
+        if not hasattr(state, "mrq_active_delegate_callables"):
+            state.mrq_active_delegate_callables = []
     return state

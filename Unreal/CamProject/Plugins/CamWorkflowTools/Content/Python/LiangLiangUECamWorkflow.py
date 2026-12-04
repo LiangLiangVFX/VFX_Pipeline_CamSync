@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import ctypes
 import threading
+import atexit
 
 _CURR_PY_DIR = os.path.dirname(os.path.abspath(__file__))
 if _CURR_PY_DIR not in sys.path:
@@ -39,9 +40,11 @@ _SAVED_DIR_FALLBACK = os.path.dirname(CONFIG_FILE_PATH)
 TEMP_WORKER_DIR = os.path.normpath(os.path.join(_SAVED_DIR_FALLBACK, "Temp"))
 DEPTH_PRO_WORKER_PATH = os.path.join(TEMP_WORKER_DIR, "ll_depth_pro_worker.py")
 DEPTH_PRO_DAEMON_INFO_PATH = os.path.join(TEMP_WORKER_DIR, "ll_depth_pro_daemon.json")
+DEPTH_PRO_DAEMON_STATUS_PATH = os.path.join(TEMP_WORKER_DIR, "ll_depth_pro_daemon_status.json")
 DEPTH_PRO_DAEMON_LOG_PATH = os.path.join(TEMP_WORKER_DIR, "ll_depth_pro_daemon.log")
 
-TOOL_VERSION_TAG = "5.15"
+TOOL_VERSION_TAG = "5.16"
+DEPTH_PRO_WORKER_VER = "2.0_progress_release"
 
 _GLOBAL_DIST_WIN = getattr(sys, "_LL_PLATE_DIST_WIN", None)
 _DIST_SLATE_TICK_HANDLE = getattr(sys, "_LL_DIST_SLATE_TICK_HANDLE", None)
@@ -50,6 +53,24 @@ _ASYNC_JOB_TICK_HANDLE = None
 _RAW_VERSION_CACHE = {}
 _RESIDENT_DAEMON_PROC = None
 _RESIDENT_DAEMON_CKPT = ""
+_LAST_SHUTTING_DOWN_PROC = None
+_PROJECT_PLUGINS_DIR_CACHE = ""
+
+
+def _get_cached_project_plugins_dir():
+    """仅允许主线程查询并缓存 unreal.Paths.project_plugins_dir()，避免后台线程跨线程调用 Unreal API"""
+    global _PROJECT_PLUGINS_DIR_CACHE
+    if _PROJECT_PLUGINS_DIR_CACHE:
+        return _PROJECT_PLUGINS_DIR_CACHE
+    if unreal is not None and tk_ui_kit.is_main_thread():
+        try:
+            p = str(unreal.Paths.project_plugins_dir() or "").strip()
+            if p:
+                _PROJECT_PLUGINS_DIR_CACHE = p
+                return p
+        except Exception:
+            pass
+    return ""
 
 
 def _recv_socket_json_line(sock, chunk_size=4096):
@@ -94,11 +115,12 @@ def _float_fps_to_frame_rate_pair(fps_val):
 DERIVED_SEQ_SUFFIXES = ue_helpers.DERIVED_SEQ_SUFFIXES
 
 # =============================================================================
-# 独立进程 Depth Pro 推理脚本模板 (支持单次 CLI + 常驻守护进程双模式，FP16 加速)
+# 独立进程 Depth Pro 推理脚本模板 (支持实时进度上报 + 推理完成释放显存与进程占用)
 # =============================================================================
 DEPTH_PRO_WORKER_SCRIPT = """# -*- coding: utf-8 -*-
 import os
 import sys
+import gc
 import json
 import time
 import socket
@@ -110,6 +132,38 @@ from PIL import Image
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+WORKER_VER = "2.0_progress_release"
+
+
+def _write_atomic_json(json_path, payload):
+    if not json_path:
+        return
+    try:
+        parent_d = os.path.dirname(os.path.abspath(json_path))
+        if parent_d:
+            os.makedirs(parent_d, exist_ok=True)
+        tmp_p = f"{json_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp_p, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp_p, json_path)
+    except Exception:
+        pass
+
+
+def _write_progress(json_path, pct, stage, message, extra=None):
+    if not json_path:
+        return
+    payload = {
+        "pct": int(max(0, min(100, pct))),
+        "stage": str(stage or ""),
+        "message": str(message or ""),
+        "ts": time.time(),
+        "pid": os.getpid(),
+    }
+    if isinstance(extra, dict):
+        payload.update(extra)
+    _write_atomic_json(json_path, payload)
 
 
 def load_rgb_image(image_path):
@@ -138,8 +192,9 @@ def load_rgb_image(image_path):
 
 
 class DepthProEngineHolder(object):
-    def __init__(self, checkpoint_path=""):
+    def __init__(self, checkpoint_path="", status_json_path=""):
         import types
+        _write_progress(status_json_path, 20, "import_torch", "正在初始化 PyTorch / CUDA 运行时环境...")
         try:
             import pillow_heif
         except ImportError:
@@ -153,9 +208,19 @@ class DepthProEngineHolder(object):
         self.torch = torch
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.precision = torch.float16 if self.device == "cuda" else torch.float32
+        self._lock = threading.Lock()
+        self.model = None
+        self.transform = None
 
         if self.device == "cuda":
             torch.backends.cudnn.benchmark = False
+
+        dev_label = "CUDA FP16" if self.device == "cuda" else "CPU FP32"
+        _write_progress(
+            status_json_path, 35, "load_weights",
+            f"正在加载 Depth Pro 权重至 {dev_label} 显存/内存（首次约 10~30s）...",
+            {"device": self.device},
+        )
 
         if checkpoint_path and os.path.isfile(checkpoint_path):
             cfg = dataclasses.replace(
@@ -170,9 +235,30 @@ class DepthProEngineHolder(object):
                 device=self.device, precision=self.precision
             )
         self.model.eval()
-        self._lock = threading.Lock()
+        _write_progress(
+            status_json_path, 50, "daemon_ready",
+            f"模型权重加载完成 ({dev_label})，准备分析源片...",
+            {"device": self.device},
+        )
 
-    def infer_distance(self, image_path, focal_mm, sensor_width_mm=36.0, mask_path="", auto_person_seg=True):
+    def release_resources(self):
+        with self._lock:
+            self.model = None
+            self.transform = None
+        try:
+            gc.collect()
+        except Exception:
+            pass
+        try:
+            torch_mod = getattr(self, "torch", None)
+            if torch_mod is not None and torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+                if hasattr(torch_mod.cuda, "ipc_collect"):
+                    torch_mod.cuda.ipc_collect()
+        except Exception:
+            pass
+
+    def infer_distance(self, image_path, focal_mm, sensor_width_mm=36.0, mask_path="", auto_person_seg=True, progress_json=""):
         t0 = time.time()
         result = {
             "ok": False,
@@ -184,12 +270,16 @@ class DepthProEngineHolder(object):
             "mask_source": "none",
             "f_px": 0.0,
             "resolution": [0, 0],
+            "device": self.device,
             "elapsed_sec": 0.0,
         }
+        inp_tensor = None
+        pred = None
         try:
             if not image_path or not os.path.isfile(image_path):
                 raise FileNotFoundError(f"找不到未抠像源片文件: {image_path}")
 
+            _write_progress(progress_json, 56, "load_image", f"正在读取并预处理源片: {os.path.basename(image_path)}...")
             pil_img = load_rgb_image(image_path)
             w, h = pil_img.size
             result["resolution"] = [w, h]
@@ -200,7 +290,15 @@ class DepthProEngineHolder(object):
             result["f_px"] = round(f_px, 2)
 
             inp_tensor = self.transform(pil_img)
+            dev_label = "CUDA FP16" if self.device == "cuda" else "CPU FP32"
+            _write_progress(
+                progress_json, 68, "infer",
+                f"正在执行 Depth Pro 深度神经网络推理 ({dev_label} · {w}x{h} · f={focal_mm:.1f}mm)...",
+                {"device": self.device, "resolution": [w, h]},
+            )
             with self._lock:
+                if self.model is None:
+                    raise RuntimeError("推理模型已释放，请重新触发测距")
                 with self.torch.inference_mode():
                     if self.device == "cuda":
                         with self.torch.amp.autocast("cuda", dtype=self.torch.float16):
@@ -210,6 +308,18 @@ class DepthProEngineHolder(object):
 
             depth_map = pred["depth"].detach().cpu().float().numpy()
 
+            # 推理张量即用即清，立刻腾出中间推理显存
+            try:
+                del pred
+                pred = None
+                del inp_tensor
+                inp_tensor = None
+                if self.device == "cuda":
+                    self.torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+            _write_progress(progress_json, 86, "solve_depth", "正在过滤背景干扰并提取前景人物物理深度...")
             person_mask = None
             if mask_path and os.path.isfile(mask_path):
                 m_img = Image.open(mask_path).convert("L").resize((w, h), Image.NEAREST)
@@ -244,6 +354,10 @@ class DepthProEngineHolder(object):
             direct_m = float(np.sqrt(x_meters ** 2 + y_meters ** 2 + z_meters ** 2))
             plate_cm = float(np.clip(z_meters * 100.0, 30.0, 50000.0))
 
+            _write_progress(
+                progress_json, 95, "postprocess",
+                f"深度求解完成 ({z_meters:.2f}m -> {plate_cm:.1f} cm)，准备释放显存与进程占用..."
+            )
             result.update({
                 "ok": True,
                 "Z_depth_m": round(z_meters, 3),
@@ -253,6 +367,17 @@ class DepthProEngineHolder(object):
             })
         except Exception as exc:
             result["error"] = str(exc)
+            _write_progress(progress_json, 0, "error", f"推理异常: {exc}")
+        finally:
+            try:
+                del pred, inp_tensor
+            except Exception:
+                pass
+            try:
+                if self.device == "cuda":
+                    self.torch.cuda.empty_cache()
+            except Exception:
+                pass
 
         result["elapsed_sec"] = round(time.time() - t0, 2)
         return result
@@ -260,32 +385,41 @@ class DepthProEngineHolder(object):
 
 def _async_infer_and_write_file(engine, req):
     out_json = req.get("output_json", "")
+    prog_json = req.get("progress_json", "")
     res = engine.infer_distance(
         image_path=req.get("image", ""),
         focal_mm=req.get("focal_mm", 35.0),
         sensor_width_mm=req.get("sensor_width_mm", 36.0),
         mask_path=req.get("mask", ""),
         auto_person_seg=bool(req.get("auto_person_seg", True)),
+        progress_json=prog_json,
     )
     if out_json:
-        os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
-        tmp_json = out_json + ".tmp"
-        with open(tmp_json, "w", encoding="utf-8") as f:
-            json.dump(res, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_json, out_json)
+        _write_atomic_json(out_json, res)
 
 
-def run_daemon_server(checkpoint_path, info_json_path, idle_timeout_sec=1800):
-    engine = DepthProEngineHolder(checkpoint_path=checkpoint_path)
+def run_daemon_server(checkpoint_path, info_json_path, idle_timeout_sec=1800, status_json_path=""):
+    _write_progress(status_json_path, 12, "boot", "已拉起独立 Depth Pro 推理进程，正在准备运行环境...")
+    try:
+        engine = DepthProEngineHolder(checkpoint_path=checkpoint_path, status_json_path=status_json_path)
+    except Exception as exc:
+        _write_progress(status_json_path, 0, "error", f"模型环境初始化失败: {exc}")
+        raise
+
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
     srv.listen(8)
     srv.settimeout(5.0)
     port = srv.getsockname()[1]
 
-    os.makedirs(os.path.dirname(os.path.abspath(info_json_path)), exist_ok=True)
-    with open(info_json_path, "w", encoding="utf-8") as f:
-        json.dump({"pid": os.getpid(), "port": port, "checkpoint": checkpoint_path}, f)
+    _write_atomic_json(info_json_path, {
+        "pid": os.getpid(),
+        "port": port,
+        "checkpoint": checkpoint_path,
+        "worker_ver": WORKER_VER,
+        "device": engine.device,
+        "status_json": status_json_path,
+    })
 
     last_active = time.time()
     try:
@@ -316,9 +450,10 @@ def run_daemon_server(checkpoint_path, info_json_path, idle_timeout_sec=1800):
                 req = json.loads(req_str)
                 cmd_type = req.get("cmd", "infer")
                 if cmd_type == "ping":
-                    resp = {"ok": True, "pong": True, "pid": os.getpid()}
+                    resp = {"ok": True, "pong": True, "pid": os.getpid(), "worker_ver": WORKER_VER}
                 elif cmd_type == "shutdown":
-                    resp = {"ok": True, "shutdown": True}
+                    engine.release_resources()
+                    resp = {"ok": True, "shutdown": True, "released": True}
                     conn.sendall((json.dumps(resp, ensure_ascii=False) + "\\n").encode("utf-8"))
                     conn.close()
                     break
@@ -333,6 +468,7 @@ def run_daemon_server(checkpoint_path, info_json_path, idle_timeout_sec=1800):
                         sensor_width_mm=req.get("sensor_width_mm", 36.0),
                         mask_path=req.get("mask", ""),
                         auto_person_seg=bool(req.get("auto_person_seg", True)),
+                        progress_json=req.get("progress_json", ""),
                     )
                 conn.sendall((json.dumps(resp, ensure_ascii=False) + "\\n").encode("utf-8"))
             except Exception as exc:
@@ -347,12 +483,27 @@ def run_daemon_server(checkpoint_path, info_json_path, idle_timeout_sec=1800):
                     pass
     finally:
         try:
+            engine.release_resources()
+        except Exception:
+            pass
+        try:
             srv.close()
         except Exception:
             pass
         try:
             if os.path.isfile(info_json_path):
-                os.remove(info_json_path)
+                with open(info_json_path, "r", encoding="utf-8") as f:
+                    cur_info = json.load(f)
+                if int(cur_info.get("pid", 0)) == os.getpid():
+                    os.remove(info_json_path)
+        except Exception:
+            pass
+        try:
+            if status_json_path and os.path.isfile(status_json_path):
+                with open(status_json_path, "r", encoding="utf-8") as f:
+                    cur_st = json.load(f)
+                if int(cur_st.get("pid", 0)) == os.getpid():
+                    os.remove(status_json_path)
         except Exception:
             pass
 
@@ -361,6 +512,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--daemon", action="store_true")
     parser.add_argument("--info_json", default="")
+    parser.add_argument("--status_json", default="")
     parser.add_argument("--idle_timeout", type=int, default=1800)
     parser.add_argument("--image", default="")
     parser.add_argument("--focal_mm", type=float, default=35.0)
@@ -369,27 +521,30 @@ def main():
     parser.add_argument("--checkpoint", default="")
     parser.add_argument("--auto_person_seg", action="store_true")
     parser.add_argument("--output_json", default="")
+    parser.add_argument("--progress_json", default="")
     args = parser.parse_args()
 
     if args.daemon:
         run_daemon_server(
             checkpoint_path=args.checkpoint,
             info_json_path=args.info_json,
-            idle_timeout_sec=args.idle_timeout
+            idle_timeout_sec=args.idle_timeout,
+            status_json_path=args.status_json,
         )
         return
 
-    engine = DepthProEngineHolder(checkpoint_path=args.checkpoint)
+    engine = DepthProEngineHolder(checkpoint_path=args.checkpoint, status_json_path=args.status_json)
     result = engine.infer_distance(
         image_path=args.image,
         focal_mm=args.focal_mm,
         sensor_width_mm=args.sensor_width_mm,
         mask_path=args.mask,
         auto_person_seg=args.auto_person_seg,
+        progress_json=args.progress_json,
     )
-    os.makedirs(os.path.dirname(os.path.abspath(args.output_json)), exist_ok=True)
-    with open(args.output_json, "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
+    engine.release_resources()
+    if args.output_json:
+        _write_atomic_json(args.output_json, result)
 
 
 if __name__ == "__main__":
@@ -468,7 +623,8 @@ def _acquire_single_tk_master_root():
 
 class UECamWorkflowPipeline(object):
     def __init__(self):
-        pass
+        config_store.get_config_file_path()
+        _get_cached_project_plugins_dir()
 
     # =========================================================================
     # 0. 配置文件读写与工程 Shot 目录探测
@@ -851,12 +1007,9 @@ class UECamWorkflowPipeline(object):
             "C:/ProgramData/anaconda3/envs",
         ]
 
-        try:
-            plugins_dir = unreal.Paths.project_plugins_dir()
-            if os.path.isdir(plugins_dir):
-                search_patterns.append(plugins_dir)
-        except Exception:
-            pass
+        plugins_dir = _get_cached_project_plugins_dir()
+        if plugins_dir and os.path.isdir(plugins_dir):
+            search_patterns.append(plugins_dir)
 
         for base_dir in search_patterns:
             if not os.path.isdir(base_dir):
@@ -1129,7 +1282,11 @@ class UECamWorkflowPipeline(object):
             exp_norm = os.path.normpath(expected_ckpt).replace("\\", "/").lower() if expected_ckpt else ""
             run_ckpt = str(info.get("checkpoint", "")).strip()
             run_norm = os.path.normpath(run_ckpt).replace("\\", "/").lower() if run_ckpt else ""
-            ckpt_mismatch = bool(exp_norm and run_norm and exp_norm != run_norm) or (bool(exp_norm) and not run_norm)
+            ckpt_mismatch = (
+                bool(exp_norm and run_norm and exp_norm != run_norm)
+                or (bool(exp_norm) and not run_norm)
+                or (str(info.get("worker_ver", "")) != DEPTH_PRO_WORKER_VER)
+            )
 
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.settimeout(0.15)
@@ -1160,7 +1317,7 @@ class UECamWorkflowPipeline(object):
         return 0
 
     def ensure_resident_daemon_started(self, py_exe, ckpt_path=""):
-        global _RESIDENT_DAEMON_PROC, _RESIDENT_DAEMON_CKPT
+        global _RESIDENT_DAEMON_PROC, _RESIDENT_DAEMON_CKPT, _LAST_SHUTTING_DOWN_PROC
         port = self._query_running_daemon_port(ckpt_path)
         if port > 0:
             return port
@@ -1171,13 +1328,26 @@ class UECamWorkflowPipeline(object):
                 # 守护进程已处于模型加载启动窗口期，避免重复拉起多个重进程
                 return 0
 
+        # 若上一轮推理进程正在异步释放 CUDA 上下文，稍作短等待避免双进程抢占显存
+        prev_proc = _LAST_SHUTTING_DOWN_PROC
+        if prev_proc is not None and prev_proc.poll() is None:
+            try:
+                prev_proc.wait(timeout=1.2)
+            except Exception:
+                try:
+                    prev_proc.terminate()
+                except Exception:
+                    pass
+            _LAST_SHUTTING_DOWN_PROC = None
+
         worker_py = self.ensure_depth_pro_worker_script()
         cmd = [
             py_exe,
             worker_py,
             "--daemon",
             "--info_json", DEPTH_PRO_DAEMON_INFO_PATH,
-            "--idle_timeout", "1800",
+            "--status_json", DEPTH_PRO_DAEMON_STATUS_PATH,
+            "--idle_timeout", "600",
         ]
         if ckpt_path and os.path.isfile(ckpt_path):
             cmd.extend(["--checkpoint", ckpt_path])
@@ -1185,6 +1355,12 @@ class UECamWorkflowPipeline(object):
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             os.makedirs(TEMP_WORKER_DIR, exist_ok=True)
+            for p_clean in (DEPTH_PRO_DAEMON_STATUS_PATH, DEPTH_PRO_DAEMON_INFO_PATH):
+                try:
+                    if os.path.isfile(p_clean):
+                        os.remove(p_clean)
+                except Exception:
+                    pass
             log_fh = open(DEPTH_PRO_DAEMON_LOG_PATH, "w", encoding="utf-8", errors="replace")
             try:
                 _RESIDENT_DAEMON_PROC = subprocess.Popen(
@@ -1243,7 +1419,7 @@ class UECamWorkflowPipeline(object):
 
     def start_async_plate_distance_job(self, shot_name, shot_key, focal_mm,
                                        sensor_width_mm=36.0, ep="", frame_offset=0,
-                                       preferred_version="", on_complete_cb=None):
+                                       preferred_version="", on_complete_cb=None, on_progress_cb=None):
         global _ASYNC_PLATE_JOBS
 
         params, err_reason = self._prepare_raw_plate_inference_params(
@@ -1260,12 +1436,15 @@ class UECamWorkflowPipeline(object):
 
         port = self.ensure_resident_daemon_started(params["py_exe"], params["ckpt_path"])
         cache_key = self._build_distance_cache_key(shot_key, params["used_ver"], frame_offset, focal_mm)
-        out_json = os.path.join(TEMP_WORKER_DIR, f"ll_dp_async_{int(time.time() * 1000)}_{os.getpid()}.json").replace('\\', '/')
+        uid = f"{int(time.time() * 1000)}_{os.getpid()}_{len(_ASYNC_PLATE_JOBS)}"
+        out_json = os.path.join(TEMP_WORKER_DIR, f"ll_dp_async_{uid}.json").replace('\\', '/')
+        progress_json = os.path.join(TEMP_WORKER_DIR, f"ll_dp_prog_{uid}.json").replace('\\', '/')
 
         job_info = {
             "port": port,
             "dispatched": False,
             "out_json": out_json,
+            "progress_json": progress_json,
             "params": params,
             "shot_name": shot_name,
             "shot_key": shot_key,
@@ -1276,9 +1455,19 @@ class UECamWorkflowPipeline(object):
             "sensor_width_mm": float(sensor_width_mm),
             "frame_offset": int(frame_offset),
             "start_time": time.time(),
+            "last_prog_ui_ts": 0.0,
+            "last_stage": "",
+            "last_pct": 5,
+            "last_msg": "正在准备未抠像源片并检测 Depth Pro 推理引擎...",
             "on_complete_cb": on_complete_cb,
+            "on_progress_cb": on_progress_cb,
         }
         _ASYNC_PLATE_JOBS.append(job_info)
+        if callable(on_progress_cb):
+            try:
+                on_progress_cb(5, "prepare", job_info["last_msg"], 0.0, True)
+            except Exception:
+                pass
         _ensure_async_job_ticker()
 
         ver_note = f" | 版本 {params['used_ver']}" if params["used_ver"] else ""
@@ -2056,7 +2245,8 @@ class UECamWorkflowPipeline(object):
 
         return ep_hint, shot_hint, cam_act, plate_act, cur_seq
 
-    def remeasure_and_apply_scene_plate(self, frame_offset=0, preferred_version="", async_callback=None, explicit_ep="", explicit_shot=""):
+    def remeasure_and_apply_scene_plate(self, frame_offset=0, preferred_version="", async_callback=None,
+                                        explicit_ep="", explicit_shot="", progress_callback=None):
         ep_hint, shot_hint, cam_act, plate_act, cur_seq = self.get_active_shot_context(require_open_sequence=False)
         if explicit_shot:
             shot_hint = str(explicit_shot)
@@ -2085,7 +2275,8 @@ class UECamWorkflowPipeline(object):
             ep=ep_hint,
             frame_offset=frame_offset,
             preferred_version=preferred_version,
-            on_complete_cb=async_callback
+            on_complete_cb=async_callback,
+            on_progress_cb=progress_callback,
         )
         return ok, msg
 
@@ -2118,13 +2309,34 @@ def _handle_plate_distance_failure(pipe, shot_name, shot_key, reason_txt, on_com
             pass
 
 
+def _safe_print(msg):
+    try:
+        print(msg)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        print(str(msg).encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
 def _cleanup_temp_job_image(job):
     temp_copy = (job.get("params") or {}).get("temp_image_copy", "")
-    if temp_copy and os.path.isfile(temp_copy):
-        try:
-            os.remove(temp_copy)
-        except Exception:
-            pass
+    prog_json = job.get("progress_json", "")
+    for tmp_f in (temp_copy, prog_json):
+        if tmp_f and os.path.isfile(tmp_f):
+            try:
+                os.remove(tmp_f)
+            except Exception:
+                pass
+
+
+def _read_json_file_safe(json_path):
+    if not json_path or not os.path.isfile(json_path):
+        return {}
+    try:
+        with open(json_path, "r", encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 def _read_daemon_failure_tail(max_lines=3):
@@ -2138,6 +2350,130 @@ def _read_daemon_failure_tail(max_lines=3):
     except Exception:
         pass
     return ""
+
+
+def shutdown_depth_pro_daemon(wait_proc=False, timeout_sec=1.5):
+    """
+    推理结束后立即释放 Depth Pro 后台推理进程与 CUDA/RAM 显存占用。
+    仅在纯 Python 线程中收尾 socket 与子进程，不调用任何 Unreal API。
+    """
+    global _RESIDENT_DAEMON_PROC, _RESIDENT_DAEMON_CKPT, _LAST_SHUTTING_DOWN_PROC
+    proc = _RESIDENT_DAEMON_PROC
+    _RESIDENT_DAEMON_PROC = None
+    _RESIDENT_DAEMON_CKPT = ""
+
+    port = 0
+    info_data = _read_json_file_safe(DEPTH_PRO_DAEMON_INFO_PATH)
+    if info_data:
+        try:
+            port = int(info_data.get("port", 0))
+        except Exception:
+            port = 0
+
+    for p_rm in (DEPTH_PRO_DAEMON_INFO_PATH, DEPTH_PRO_DAEMON_STATUS_PATH):
+        try:
+            if os.path.isfile(p_rm):
+                os.remove(p_rm)
+        except Exception:
+            pass
+
+    if port <= 0 and (proc is None or proc.poll() is not None):
+        pending_proc = _LAST_SHUTTING_DOWN_PROC
+        if wait_proc and pending_proc is not None and pending_proc.poll() is None:
+            try:
+                pending_proc.wait(timeout=max(0.2, float(timeout_sec or 1.5)))
+            except Exception:
+                try:
+                    pending_proc.terminate()
+                    pending_proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+            _LAST_SHUTTING_DOWN_PROC = None
+        return False
+
+    if proc is not None:
+        _LAST_SHUTTING_DOWN_PROC = proc
+
+    def _do_shutdown():
+        if port > 0:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(0.5)
+                s.connect(("127.0.0.1", port))
+                s.sendall(b'{"cmd":"shutdown"}\n')
+                _recv_socket_json_line(s)
+                s.close()
+            except Exception:
+                pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=max(0.2, float(timeout_sec or 1.5)))
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.6)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+    if wait_proc:
+        _do_shutdown()
+    else:
+        threading.Thread(target=_do_shutdown, name="LL_DepthProRelease", daemon=True).start()
+    return True
+
+
+sys._LL_DP_SHUTDOWN_FN = shutdown_depth_pro_daemon
+if not getattr(sys, "_LL_DP_ATEXIT_HOOKED", False):
+    atexit.register(lambda: sys._LL_DP_SHUTDOWN_FN(wait_proc=True, timeout_sec=0.8) if callable(getattr(sys, "_LL_DP_SHUTDOWN_FN", None)) else None)
+    sys._LL_DP_ATEXIT_HOOKED = True
+
+
+def _emit_job_progress(job, pct, stage, msg, elapsed, is_milestone=False):
+    pct_i = int(max(0, min(100, pct)))
+    stage_changed = (stage != job.get("last_stage") or msg != job.get("last_msg"))
+    now_t = time.time()
+    if not stage_changed and not is_milestone and (now_t - float(job.get("last_prog_ui_ts", 0.0) or 0.0) < 0.14):
+        return
+
+    job["last_prog_ui_ts"] = now_t
+    job["last_stage"] = stage
+    job["last_pct"] = pct_i
+    job["last_msg"] = msg
+
+    if stage_changed or is_milestone:
+        _safe_print(f"[CamWorkflow] [{pct_i:3d}%] {msg}")
+
+    prog_cb = job.get("on_progress_cb") or getattr(sys, "_LL_PLATE_DIST_PROGRESS_CB", None)
+    if callable(prog_cb):
+        try:
+            prog_cb(pct_i, stage, msg, elapsed, stage_changed or is_milestone)
+        except Exception:
+            pass
+
+
+def _compute_stage_creep_pct(base_pct, stage_name, now_t, stage_enter_t):
+    caps = {
+        "boot": (12, 19, 1.5),
+        "import_torch": (20, 33, 4.0),
+        "load_weights": (35, 49, 18.0),
+        "daemon_ready": (50, 51, 1.0),
+        "dispatched": (52, 55, 1.0),
+        "load_image": (56, 65, 3.0),
+        "infer": (68, 84, 8.0),
+        "solve_depth": (86, 93, 2.0),
+        "postprocess": (95, 98, 1.0),
+    }
+    cfg = caps.get(stage_name)
+    if not cfg:
+        return int(base_pct)
+    lo, hi, span_sec = cfg
+    start_p = max(int(base_pct), lo)
+    dt = max(0.0, now_t - float(stage_enter_t or now_t))
+    creep = min(hi, int(start_p + (hi - start_p) * min(1.0, dt / span_sec)))
+    return max(start_p, creep)
 
 
 def _poll_async_plate_jobs(delta_time):
@@ -2156,7 +2492,9 @@ def _poll_async_plate_jobs(delta_time):
 
     pipe = UECamWorkflowPipeline()
     remaining = []
+    finished_events = []
     now_t = time.time()
+
     for job in _ASYNC_PLATE_JOBS:
         elapsed = now_t - job["start_time"]
         shot_name = job.get("shot_name", "")
@@ -2166,10 +2504,26 @@ def _poll_async_plate_jobs(delta_time):
 
         if elapsed > 180:
             _cleanup_temp_job_image(job)
-            _handle_plate_distance_failure(pipe, shot_name, shot_key, "推理超时 (180s)", on_complete_cb=cb)
+            finished_events.append(("fail", job, shot_name, shot_key, "推理超时 (180s)", cb, elapsed))
             continue
 
         if not job.get("dispatched", False):
+            # 读取守护进程启动与加载权重的实时阶段进度
+            st_data = _read_json_file_safe(DEPTH_PRO_DAEMON_STATUS_PATH)
+            if st_data:
+                st_stage = str(st_data.get("stage", ""))
+                st_msg = str(st_data.get("message", ""))
+                st_pct = int(st_data.get("pct", job.get("last_pct", 10)) or 10)
+                if st_stage == "error":
+                    _cleanup_temp_job_image(job)
+                    finished_events.append(("fail", job, shot_name, shot_key, f"Depth Pro 初始化失败: {st_msg}", cb, elapsed))
+                    continue
+                if st_stage != job.get("last_raw_stage"):
+                    job["last_raw_stage"] = st_stage
+                    job["stage_enter_ts"] = now_t
+                show_pct = max(job.get("last_pct", 5), _compute_stage_creep_pct(st_pct, st_stage, now_t, job.get("stage_enter_ts", now_t)))
+                _emit_job_progress(job, show_pct, st_stage or "boot", st_msg or "正在初始化 Depth Pro 推理引擎...", elapsed)
+
             # 若外部 Depth Pro 守护进程提前崩溃退出，立即读取日志反馈失败，不再干等 180s
             proc = _RESIDENT_DAEMON_PROC
             if proc is not None and proc.poll() is not None:
@@ -2177,14 +2531,14 @@ def _poll_async_plate_jobs(delta_time):
                 _RESIDENT_DAEMON_PROC = None
                 err_tail = _read_daemon_failure_tail() or f"进程异常退出 (exit={exit_code})"
                 _cleanup_temp_job_image(job)
-                _handle_plate_distance_failure(pipe, shot_name, shot_key, f"Depth Pro 启动失败: {err_tail}", on_complete_cb=cb)
+                finished_events.append(("fail", job, shot_name, shot_key, f"Depth Pro 启动失败: {err_tail}", cb, elapsed))
                 continue
 
             params = job["params"]
             port = job.get("port", 0)
             if port <= 0:
                 last_probe = float(job.get("last_probe_ts", 0.0) or 0.0)
-                if now_t - last_probe < 0.30:
+                if now_t - last_probe < 0.25:
                     remaining.append(job)
                     continue
                 job["last_probe_ts"] = now_t
@@ -2206,22 +2560,48 @@ def _poll_async_plate_jobs(delta_time):
                     "sensor_width_mm": params["sensor_width_mm"],
                     "auto_person_seg": params["auto_person_seg"],
                     "output_json": out_json,
+                    "progress_json": job.get("progress_json", ""),
                 }
                 s.sendall((json.dumps(req_payload, ensure_ascii=False) + "\n").encode("utf-8"))
                 ack = _recv_socket_json_line(s)
                 s.close()
                 if ack.get("ok"):
                     job["dispatched"] = True
+                    job["last_raw_stage"] = "dispatched"
+                    job["stage_enter_ts"] = now_t
+                    _emit_job_progress(job, 52, "dispatched", "引擎已就绪，正在读取并分析未抠像源片...", elapsed, True)
                     remaining.append(job)
                 else:
                     _cleanup_temp_job_image(job)
-                    _handle_plate_distance_failure(pipe, shot_name, shot_key, ack.get("error", "投递失败"), on_complete_cb=cb)
+                    finished_events.append(("fail", job, shot_name, shot_key, ack.get("error", "投递失败"), cb, elapsed))
             except Exception as exc:
                 _cleanup_temp_job_image(job)
-                _handle_plate_distance_failure(pipe, shot_name, shot_key, str(exc), on_complete_cb=cb)
+                finished_events.append(("fail", job, shot_name, shot_key, str(exc), cb, elapsed))
             continue
 
         if not os.path.isfile(out_json):
+            proc = _RESIDENT_DAEMON_PROC
+            if proc is not None and proc.poll() is not None and not os.path.isfile(out_json):
+                exit_code = proc.returncode
+                _RESIDENT_DAEMON_PROC = None
+                err_tail = _read_daemon_failure_tail() or f"推理进程意外中断 (exit={exit_code})"
+                _cleanup_temp_job_image(job)
+                finished_events.append(("fail", job, shot_name, shot_key, err_tail, cb, elapsed))
+                continue
+
+            p_data = _read_json_file_safe(job.get("progress_json", ""))
+            if p_data:
+                p_stage = str(p_data.get("stage", ""))
+                p_msg = str(p_data.get("message", ""))
+                p_pct = int(p_data.get("pct", job.get("last_pct", 52)) or 52)
+                if p_stage != job.get("last_raw_stage"):
+                    job["last_raw_stage"] = p_stage
+                    job["stage_enter_ts"] = now_t
+                show_pct = max(job.get("last_pct", 52), _compute_stage_creep_pct(p_pct, p_stage, now_t, job.get("stage_enter_ts", now_t)))
+                _emit_job_progress(job, show_pct, p_stage or "infer", p_msg or "正在执行 Depth Pro 深度推理...", elapsed)
+            elif job.get("last_stage"):
+                show_pct = max(job.get("last_pct", 52), _compute_stage_creep_pct(job.get("last_pct", 52), job.get("last_stage"), now_t, job.get("stage_enter_ts", now_t)))
+                _emit_job_progress(job, show_pct, job.get("last_stage"), job.get("last_msg", "正在执行深度推理..."), elapsed)
             remaining.append(job)
             continue
 
@@ -2240,12 +2620,33 @@ def _poll_async_plate_jobs(delta_time):
         _cleanup_temp_job_image(job)
 
         if res_data.get("ok"):
+            finished_events.append(("ok", job, shot_name, shot_key, res_data, cb, elapsed))
+        else:
+            err_txt = res_data.get("error", "未知推理异常")
+            finished_events.append(("fail", job, shot_name, shot_key, err_txt, cb, elapsed))
+
+    _ASYNC_PLATE_JOBS = remaining
+    if not _ASYNC_PLATE_JOBS:
+        # 队列全部结束后立即触发模型/显存与外部推理进程释放
+        shutdown_depth_pro_daemon(wait_proc=False)
+        if _ASYNC_JOB_TICK_HANDLE is not None:
+            try:
+                unreal.unregister_slate_post_tick_callback(_ASYNC_JOB_TICK_HANDLE)
+            except Exception:
+                pass
+            _ASYNC_JOB_TICK_HANDLE = None
+
+    for ev_type, job, shot_name, shot_key, payload, cb, elapsed in finished_events:
+        if ev_type == "ok":
+            res_data = payload
             dist_cm = float(res_data.get("plate_distance_cm", 400.0))
             z_m = float(res_data.get("Z_depth_m", dist_cm / 100.0))
             direct_m = float(res_data.get("direct_distance_m", dist_cm / 100.0))
             mask_src = str(res_data.get("mask_source", ""))
             used_ver = job.get("used_ver", "")
+            dev_str = str(res_data.get("device", "")).upper()
             infer_sec = res_data.get("elapsed_sec", round(time.time() - job["start_time"], 2))
+            total_sec = round(time.time() - job["start_time"], 2)
 
             pipe.save_cached_plate_distance(job["cache_key"], {
                 "distance_cm": dist_cm,
@@ -2266,33 +2667,30 @@ def _poll_async_plate_jobs(delta_time):
                 dist_cm, shot_label=shot_key or f"Shot {shot_name}", save_as_manual=False
             )
 
+            rel_note = "已释放 GPU 显存与推理进程占用" if not _ASYNC_PLATE_JOBS else "队列尚有任务，暂留引擎加速"
             ver_txt = f" (版本 {used_ver})" if used_ver else ""
+            dev_note = f" | 设备: {dev_str}" if dev_str else ""
             info_msg = (
                 f"未抠像源片: {os.path.basename(job['infer_rgb_path'])}{ver_txt} (第 {int(job['frame_offset']) + 1} 帧)\n"
-                f"相机内参: 焦距 {job['focal_mm']:.2f}mm | 传感器 {job['sensor_width_mm']:.2f}mm | 推理耗时: {infer_sec}s\n"
-                f"实测人物深度: {z_m:.3f}m (直线 {direct_m:.3f}m) -> ImagePlate_{shot_name} 已更新至 {dist_cm:.1f} cm"
+                f"相机内参: 焦距 {job['focal_mm']:.2f}mm | 传感器 {job['sensor_width_mm']:.2f}mm{dev_note} | 推理耗时: {infer_sec}s (总耗时 {total_sec}s)\n"
+                f"实测人物深度: {z_m:.3f}m (直线 {direct_m:.3f}m) -> ImagePlate_{shot_name} 已更新至 {dist_cm:.1f} cm ({rel_note})"
             )
-            print(f"[CamWorkflow] ✅ AI 测距完成！ImagePlate_{shot_name} -> {dist_cm:.1f} cm ({z_m:.2f}m{ver_txt}, 耗时 {infer_sec}s)")
+            _emit_job_progress(job, 100, "done", f"测距完成 ({dist_cm:.1f} cm) · {rel_note}", total_sec, True)
+            _safe_print(f"[CamWorkflow] ✅ AI 测距完成！ImagePlate_{shot_name} -> {dist_cm:.1f} cm ({z_m:.2f}m{ver_txt}, {rel_note})")
             if cb:
                 try:
                     cb(True, info_msg)
                 except Exception:
                     pass
         else:
-            err_txt = res_data.get("error", "未知推理异常")
-            _handle_plate_distance_failure(pipe, shot_name, shot_key, err_txt, on_complete_cb=cb)
-
-    _ASYNC_PLATE_JOBS = remaining
-    if not _ASYNC_PLATE_JOBS and _ASYNC_JOB_TICK_HANDLE is not None:
-        try:
-            unreal.unregister_slate_post_tick_callback(_ASYNC_JOB_TICK_HANDLE)
-        except Exception:
-            pass
-        _ASYNC_JOB_TICK_HANDLE = None
+            _emit_job_progress(job, 0, "error", f"推理未成功，已释放占用并回退默认距离: {payload}", elapsed, True)
+            _handle_plate_distance_failure(pipe, shot_name, shot_key, payload, on_complete_cb=cb)
 
 
 def _ensure_async_job_ticker():
     global _ASYNC_JOB_TICK_HANDLE
+    if unreal is None or not tk_ui_kit.is_main_thread():
+        return
     if _ASYNC_JOB_TICK_HANDLE is None:
         _ASYNC_JOB_TICK_HANDLE = unreal.register_slate_post_tick_callback(_poll_async_plate_jobs)
 
@@ -2399,12 +2797,18 @@ def show_image_plate_distance_dialog():
         pass
 
     _install_global_single_tk_root_hook()
+    tk_ui_kit.ensure_unified_tick_pump_active()
+    _get_cached_project_plugins_dir()
 
     existing_win = getattr(sys, "_LL_PLATE_DIST_WIN", None)
     existing_ver = getattr(sys, "_LL_PLATE_DIST_WIN_VER", "")
     if existing_win is not None and existing_ver == TOOL_VERSION_TAG:
         try:
             if existing_win.winfo_exists():
+                if existing_win.state() != "normal":
+                    _set_win32_alpha_fast(existing_win, 0)
+                    existing_win.deiconify()
+                    _restore_tk_window_smoothly(existing_win)
                 reg_fn = getattr(existing_win, "_ll_register_panel_fn", None)
                 if callable(reg_fn):
                     reg_fn()
@@ -2416,10 +2820,11 @@ def show_image_plate_distance_dialog():
                         poll_fn()
                     except Exception:
                         pass
-                if existing_win.state() != "normal":
-                    _set_win32_alpha_fast(existing_win, 0)
-                    existing_win.deiconify()
-                    _restore_tk_window_smoothly(existing_win)
+                if getattr(existing_win, "_ll_needs_refresh", False):
+                    existing_win._ll_needs_refresh = False
+                    force_fn = getattr(existing_win, "_ll_force_refresh_fn", None)
+                    if callable(force_fn):
+                        force_fn()
                 existing_win.lift()
                 existing_win.focus_force()
                 return
@@ -3110,7 +3515,7 @@ def show_image_plate_distance_dialog():
     )
     env_status_lbl = tk.Label(
         hdr_env,
-        text="● 引擎已就绪 (常驻加速)" if saved_py_fast else "● 检测中...",
+        text="● 引擎已就绪 (推理后自动释放)" if saved_py_fast else "● 检测中...",
         fg=C_ACCENT_GREEN if saved_py_fast else C_TEXT_MUTED,
         bg=C_CARD_HEADER,
         font=(FONT_UI, 8, "bold")
@@ -3159,23 +3564,97 @@ def show_image_plate_distance_dialog():
     badge_log_status = tk.Label(hdr_log, text="● READY", fg=C_ACCENT_GREEN, bg=C_CARD_HEADER, font=(FONT_MONO, 8, "bold"))
     badge_log_status.pack(side="right")
 
+    lbl_vram_pill = tk.Label(
+        hdr_log, text="● 显存占用: 待命 (0 MB)", fg=C_TEXT_MUTED, bg=C_CARD_HEADER, font=(FONT_UI, 8, "bold")
+    )
+    lbl_vram_pill.pack(side="right", padx=(0, 12))
+
     body_log = tk.Frame(card_log, bg=C_CARD_BG, padx=14, pady=7)
     body_log.pack(fill="both", expand=True)
 
+    prog_panel = tk.Frame(body_log, bg=C_CARD_BG)
+    prog_panel.pack(fill="x", pady=(0, 6))
+
+    prog_meta_row = tk.Frame(prog_panel, bg=C_CARD_BG)
+    prog_meta_row.pack(fill="x", pady=(0, 4))
+
+    lbl_prog_stage = tk.Label(
+        prog_meta_row, text="● 待命 · 等待下发测距指令", fg=C_TEXT_SUB, bg=C_CARD_BG,
+        font=(FONT_UI, 8, "bold"), anchor="w"
+    )
+    lbl_prog_stage.pack(side="left", fill="x", expand=True)
+
+    lbl_prog_elapsed = tk.Label(
+        prog_meta_row, text="耗时 0.0s", fg=C_TEXT_MUTED, bg=C_CARD_BG, font=(FONT_MONO, 8)
+    )
+    lbl_prog_elapsed.pack(side="right", padx=(8, 0))
+
+    lbl_prog_pct = tk.Label(
+        prog_meta_row, text="  0%", fg=C_ACCENT_CYAN, bg=C_CARD_BG, font=(FONT_MONO, 9, "bold")
+    )
+    lbl_prog_pct.pack(side="right")
+
+    prog_track = tk.Frame(
+        prog_panel, bg="#111622", height=6,
+        highlightbackground="#222938", highlightcolor="#222938", highlightthickness=1
+    )
+    prog_track.pack(fill="x")
+    prog_track.pack_propagate(False)
+    prog_fill = tk.Frame(prog_track, bg=C_ACCENT_BLUE, height=6)
+    prog_fill.place(x=0, y=0, relwidth=0.0, relheight=1.0)
+
     txt_log = tk.Text(
-        body_log, height=3, bg=C_INPUT_BG, fg=C_ACCENT_CYAN,
+        body_log, height=5, bg=C_INPUT_BG, fg=C_ACCENT_CYAN,
         relief="flat", bd=0, highlightbackground=C_INPUT_BORDER, highlightcolor=C_ACCENT_BLUE, highlightthickness=1,
         font=(FONT_UI, 9), wrap="word", padx=10, pady=6
     )
     txt_log.pack(fill="both", expand=True)
 
+    _last_appended_log_line = [""]
+
+    def _set_progress_ui(pct_val, stage_txt, elapsed_sec=0.0, bar_color=C_ACCENT_BLUE, vram_txt=None, vram_color=None):
+        try:
+            ratio = max(0.0, min(1.0, float(pct_val) / 100.0))
+            prog_fill.config(bg=bar_color)
+            prog_fill.place(x=0, y=0, relwidth=ratio, relheight=1.0)
+            lbl_prog_pct.config(text=f"{int(round(ratio * 100.0)):3d}%", fg=bar_color if ratio > 0 else C_TEXT_MUTED)
+            lbl_prog_elapsed.config(text=f"耗时 {float(elapsed_sec):.1f}s")
+            if stage_txt:
+                lbl_prog_stage.config(text=stage_txt, fg=C_TEXT_MAIN if ratio > 0 else C_TEXT_SUB)
+            if vram_txt is not None:
+                lbl_vram_pill.config(text=vram_txt, fg=vram_color or C_TEXT_SUB)
+        except Exception:
+            pass
+
+    def _append_log_line(line_text, fg_color=C_ACCENT_CYAN, reset=False):
+        try:
+            if not reset and line_text == _last_appended_log_line[0]:
+                return
+            _last_appended_log_line[0] = line_text
+            txt_log.config(state="normal", fg=fg_color)
+            if reset:
+                txt_log.delete("1.0", "end")
+                txt_log.insert("1.0", line_text)
+            else:
+                cur_txt = txt_log.get("1.0", "end-1c")
+                prefix = "\n" if cur_txt.strip() else ""
+                txt_log.insert("end", prefix + line_text)
+            txt_log.see("end")
+            txt_log.config(state="disabled")
+        except Exception:
+            pass
+
     def _set_log(msg_text, fg_color=C_ACCENT_CYAN, pill_text="● READY", pill_color=C_ACCENT_GREEN):
         try:
+            _last_appended_log_line[0] = ""
             txt_log.config(state="normal", fg=fg_color)
             txt_log.delete("1.0", "end")
             txt_log.insert("1.0", msg_text)
+            txt_log.see("end")
             txt_log.config(state="disabled")
             badge_log_status.config(text=pill_text, fg=pill_color)
+            if not _ASYNC_PLATE_JOBS and pill_text in ("● READY", "● CLEARED", "● APPLIED", "● SAVED", "● DEFAULT"):
+                _set_progress_ui(0, "● 待命 · 等待下发测距指令", 0.0, C_ACCENT_BLUE, "● 显存占用: 待命 (0 MB)", C_TEXT_MUTED)
         except Exception:
             pass
 
@@ -3507,7 +3986,7 @@ def show_image_plate_distance_dialog():
 
             _defer_tk_action(_apply_if_latest)
 
-        threading.Thread(target=_bg_raw_scan, daemon=True).start()
+        tk_ui_kit.spawn_bg_ui_worker(_bg_raw_scan, name="LL_PlateRawScan")
 
     def _on_auto_infer_raw_root():
         inferred = pipe.auto_infer_raw_plate_root_from_fbx()
@@ -3592,7 +4071,7 @@ def show_image_plate_distance_dialog():
         )
         if p:
             py_exe_var.set(p.replace('\\', '/'))
-            env_status_lbl.config(text="● 引擎已就绪 (常驻加速)", fg=C_ACCENT_GREEN)
+            env_status_lbl.config(text="● 引擎已就绪 (推理后自动释放)", fg=C_ACCENT_GREEN)
 
     def _browse_ckpt():
         p = tk_ui_kit.ask_openfilename_safe(
@@ -3649,16 +4128,56 @@ def show_image_plate_distance_dialog():
             pipe.save_config(cfg)
         return d_val, is_custom_non_default, f_off, selected_ver_holder.get("ver", "")
 
+    def _on_live_progress(pct, stage_key, msg_txt, elapsed_sec, is_milestone=False):
+        try:
+            if not win.winfo_exists():
+                return
+        except Exception:
+            return
+        if stage_key == "error":
+            badge_log_status.config(text="● ERROR", fg=C_ACCENT_RED)
+            _set_progress_ui(0, f"⚠️ {msg_txt}", elapsed_sec, C_ACCENT_RED, "● 已释放显存与进程", C_ACCENT_AMBER)
+            if is_milestone:
+                ts = time.strftime("%H:%M:%S")
+                _append_log_line(f"[{ts}] ⚠️ {msg_txt}", fg_color="#F87171")
+            return
+
+        if stage_key == "done":
+            badge_log_status.config(text="● 100% DONE", fg=C_ACCENT_GREEN)
+            _set_progress_ui(100, f"✅ {msg_txt}", elapsed_sec, C_ACCENT_GREEN, "● 已释放显存与进程", "#34D399")
+            return
+
+        badge_log_status.config(text=f"● {int(pct)}% RUNNING", fg=C_ACCENT_AMBER)
+        if stage_key in ("boot", "import_torch", "load_weights"):
+            bar_col = C_ACCENT_AMBER
+            vram_txt, vram_col = "● 正在加载模型权重至显存", C_ACCENT_AMBER
+        elif stage_key in ("infer", "solve_depth", "postprocess"):
+            bar_col = C_ACCENT_CYAN
+            vram_txt, vram_col = "● GPU/CPU 推理占用中", C_ACCENT_CYAN
+        else:
+            bar_col = C_ACCENT_BLUE
+            vram_txt, vram_col = "● 准备源片与引擎", C_ACCENT_BLUE
+
+        _set_progress_ui(pct, f"⏳ {msg_txt}", elapsed_sec, bar_col, vram_txt, vram_col)
+        if is_milestone:
+            ts = time.strftime("%H:%M:%S")
+            _append_log_line(f"[{ts}] [{int(pct):2d}%] {msg_txt}", fg_color=C_ACCENT_CYAN)
+
+    sys._LL_PLATE_DIST_PROGRESS_CB = _on_live_progress
+
     def _on_remeasure_ai_now():
         if not shot_hint:
             _set_log("⚠️ 当前尚未打开任何母版镜头序列，请先在 UE Sequencer 打开序列或从顶部选择镜头！", "#F87171", "● NO SHOT", C_ACCENT_RED)
             return
+        if _ASYNC_PLATE_JOBS:
+            _append_log_line(f"[{time.strftime('%H:%M:%S')}] ⏳ 当前已有 AI 测距任务正在执行中，请等待本轮测距及显存释放完成...", fg_color=C_ACCENT_AMBER)
+            return
         _, _, f_off, sel_ver = _save_ui_settings()
         ver_note = f" [版本 {sel_ver}]" if sel_ver else ""
-        _set_log(
-            f"⏳ 正在后台调用 Depth Pro 分析未抠像源片{ver_note}（0 阻塞视口，首次加载模型约需半分钟）...",
-            C_ACCENT_AMBER, "● RUNNING", C_ACCENT_AMBER
-        )
+        ts_now = time.strftime("%H:%M:%S")
+        _set_progress_ui(5, f"⏳ 准备未抠像源片{ver_note}，即将启动 Depth Pro...", 0.0, C_ACCENT_BLUE, "● 初始化推理任务", C_ACCENT_BLUE)
+        badge_log_status.config(text="●  5% RUNNING", fg=C_ACCENT_AMBER)
+        _append_log_line(f"[{ts_now}] [ 5%] 启动 AI 测距{ver_note}（完成后自动释放 CUDA 显存与后台进程）", fg_color=C_ACCENT_CYAN, reset=True)
 
         def _on_async_done(ok, info_txt):
             win_ref = getattr(sys, '_LL_PLATE_DIST_WIN', None)
@@ -3673,11 +4192,13 @@ def show_image_plate_distance_dialog():
                     new_cm = pipe.get_image_plate_distance_cm(p_act, fallback_cm) if pipe._is_actor_valid(p_act) else fallback_cm
                     dist_cm_var.set(f"{new_cm:.1f}")
                     _update_ctx_badges(p_lbl, new_cm)
-                    _set_log(f"✅ AI 测距完成并已同步数值至输入框与主面板！\n{info_txt}", C_ACCENT_GREEN, "● SUCCESS", C_ACCENT_GREEN)
+                    badge_log_status.config(text="● SUCCESS", fg=C_ACCENT_GREEN)
+                    _append_log_line(f"[{time.strftime('%H:%M:%S')}] ✅ AI 测距完成并已释放占用，结果已同步：\n{info_txt}", fg_color=C_ACCENT_GREEN)
                 else:
                     dist_cm_var.set(f"{fallback_cm:.1f}")
                     _update_ctx_badges(p_lbl, fallback_cm)
-                    _set_log(f"⚠️ {info_txt}", "#F87171", "● FALLBACK", C_ACCENT_RED)
+                    badge_log_status.config(text="● FALLBACK", fg=C_ACCENT_RED)
+                    _append_log_line(f"[{time.strftime('%H:%M:%S')}] ⚠️ {info_txt}", fg_color="#F87171")
             except Exception:
                 pass
 
@@ -3687,8 +4208,11 @@ def show_image_plate_distance_dialog():
             async_callback=_on_async_done,
             explicit_ep=ep_hint,
             explicit_shot=shot_hint,
+            progress_callback=_on_live_progress,
         )
         if not started:
+            shutdown_depth_pro_daemon(wait_proc=False)
+            _set_progress_ui(0, f"⚠️ {start_msg}", 0.0, C_ACCENT_RED, "● 已释放 (0 MB)", C_TEXT_MUTED)
             _handle_plate_distance_failure(pipe, shot_hint, shot_key_hint, start_msg, on_complete_cb=_on_async_done)
 
     def _on_apply_manual_now():
@@ -3862,7 +4386,7 @@ def show_image_plate_distance_dialog():
                         saved_ck = pipe.get_distance_settings().get("depth_pro_checkpoint", "")
                         if saved_ck and not ckpt_var.get().strip():
                             ckpt_var.set(saved_ck)
-                        env_status_lbl.config(text="● 引擎已就绪 (常驻加速)", fg=C_ACCENT_GREEN)
+                        env_status_lbl.config(text="● 引擎已就绪 (推理后自动释放)", fg=C_ACCENT_GREEN)
                     else:
                         env_status_lbl.config(text="● 可选模块 (未配置时自动使用默认距离)", fg=C_TEXT_MUTED)
                 except Exception:
@@ -3870,8 +4394,9 @@ def show_image_plate_distance_dialog():
 
             _defer_tk_action(_apply_py)
 
+        _get_cached_project_plugins_dir()
         try:
-            threading.Thread(target=_bg_discover_py, daemon=True).start()
+            tk_ui_kit.spawn_bg_ui_worker(_bg_discover_py, name="LL_DepthProDiscover")
         except Exception:
             pass
 
@@ -3890,16 +4415,20 @@ def show_image_plate_distance_dialog():
     auto_seg_var.trace_add("write", _on_auto_persist_plate_opts)
     frame_off_var.trace_add("write", _on_auto_persist_plate_opts)
 
-    _defer_tk_action(_deferred_initial_sync)
-
     def _external_live_refresh_hook(ep_override="", shot_override=""):
         try:
-            if win.winfo_exists() and not getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False):
-                _refresh_shot_and_versions(
-                    manual_override_shot=False,
-                    explicit_ep=ep_override,
-                    explicit_shot=shot_override
-                )
+            if not win.winfo_exists() or getattr(sys, "_LL_IS_EXECUTING_WORKFLOW", False):
+                return
+            if win.state() != "normal":
+                # 面板已关闭隐藏时不启动后台扫描，仅标记待重开时补刷，避免孤立后台线程与多余开销
+                win._ll_needs_refresh = True
+                return
+            win._ll_needs_refresh = False
+            _refresh_shot_and_versions(
+                manual_override_shot=False,
+                explicit_ep=ep_override,
+                explicit_shot=shot_override
+            )
         except Exception:
             pass
 
@@ -3918,6 +4447,7 @@ def show_image_plate_distance_dialog():
                     _last_polled_seq_pkg[0] = seq_pkg_now
                     active_seq_name_ref[0] = cur_seq.get_name()
                     manual_shot_override["active"] = False
+                    win._ll_needs_refresh = False
                     _refresh_shot_and_versions(manual_override_shot=False)
             elif (
                 (_last_polled_seq_pkg[0] or shot_hint or ep_hint)
@@ -3930,6 +4460,7 @@ def show_image_plate_distance_dialog():
                 _last_polled_seq_pkg[0] = ""
                 _seq_confirmed_open_in_ue[0] = False
                 manual_shot_override["active"] = False
+                win._ll_needs_refresh = False
                 _refresh_shot_and_versions(manual_override_shot=False)
         except Exception:
             pass
@@ -3947,7 +4478,10 @@ def show_image_plate_distance_dialog():
 
     win._ll_register_panel_fn = _register_this_panel
     win._ll_poll_shot_fn = _auto_poll_live_shot_context
+    win._ll_force_refresh_fn = lambda: _refresh_shot_and_versions(manual_override_shot=False)
+    win._ll_needs_refresh = False
     _register_this_panel()
+    _defer_tk_action(_deferred_initial_sync)
 
 
 # =============================================================================
@@ -4111,6 +4645,12 @@ def browse_and_fill_ui_directly(widget_path):
         live_cb = getattr(sys, "_LL_PLATE_DIST_REFRESH_CB", None)
         if callable(live_cb):
             _defer_tk_action(lambda: live_cb(ep, shot))
+    elif dist_win is not None:
+        try:
+            if dist_win.winfo_exists():
+                dist_win._ll_needs_refresh = True
+        except Exception:
+            pass
 
     if _is_valid_live_euw_instance(widget_obj):
         tb_fbx = widget_obj.get_editor_property("TextBox_FBXPath")

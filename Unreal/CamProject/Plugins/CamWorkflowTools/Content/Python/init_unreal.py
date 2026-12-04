@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 CamWorkflowTools 启动入口：精准挂载至 UE 5.4 顶部主工具栏 (纯Python免编译稳定版)
-- 顶部主工具栏仅保留主入口按钮 [镜头装配] (打开 EUW_UECamImporter 面板)
-- 底板测距与 Depth Pro 环境配置由 EUW_UECamImporter 内部按钮触发
-- 预装全局单 Tcl/Tk 根解释器防崩溃钩子，彻底杜绝多面板同时开启或反复开关引发的 tcl86t.dll 闪退
+- 顶部主工具栏 [镜头装配] 相机下拉按钮提供三项选择：相机导入 / AI 测距 / 渲染分层
+- 预装全局单 Tcl/Tk 根解释器防崩溃钩子与 MRQ 渲染完成监控，确保多面板稳定切换
 Author: LiangLiangArtist
 """
 import sys
@@ -25,6 +24,11 @@ def _ensure_cam_workflow_loaded():
             mod._install_render_layer_interop_guard()
         except Exception:
             pass
+    try:
+        from ll_pipeline import mrq_monitor
+        mrq_monitor.ensure_mrq_render_finish_monitor_active(tag="RenderLayer")
+    except Exception:
+        pass
     return mod
 
 
@@ -50,13 +54,52 @@ def open_cam_importer_widget():
 
 
 def open_image_plate_distance_tool():
-    """供 EUW_UECamImporter 内部按钮调用：秒开 ImagePlate 实拍人物透视测距与深度校准面板"""
+    """呼出 ImagePlate 实拍人物透视测距与深度校准面板"""
     mod = _ensure_cam_workflow_loaded()
     mod.show_image_plate_distance_dialog()
 
 
+def open_render_layer_tool():
+    """呼出场景渲染分层与 MRQ 队列管理面板"""
+    _ensure_cam_workflow_loaded()
+    try:
+        from ll_pipeline import tk_ui_kit
+        tk_ui_kit.ensure_unified_tick_pump_active()
+    except Exception:
+        pass
+    mod = sys.modules.get("LiangLiangUERenderLayer")
+    if mod is None:
+        import LiangLiangUERenderLayer as mod
+    mod.show_render_layer_dialog()
+
+
+_TOOLBAR_MENU_ACTIONS = (
+    (
+        "ActionCamImporter",
+        "相机导入",
+        "打开 Maya 镜头交付与自动化组装面板",
+        "ClassIcon.CineCameraActor",
+        "import init_unreal; init_unreal.open_cam_importer_widget()",
+    ),
+    (
+        "ActionAIDistance",
+        "AI 测距",
+        "打开 ImagePlate 实拍人物透视测距与深度校准面板",
+        "Icons.Adjust",
+        "import init_unreal; init_unreal.open_image_plate_distance_tool()",
+    ),
+    (
+        "ActionRenderLayer",
+        "渲染分层",
+        "打开场景渲染分层与 MRQ 队列管理面板",
+        "ClassIcon.LevelSequence",
+        "import init_unreal; init_unreal.open_render_layer_tool()",
+    ),
+)
+
+
 def register_toolbar_button():
-    """使用 ToolMenus 将主按钮挂载进顶部主工具栏（自动清理旧版多余的独立测距图标）"""
+    """使用 ToolMenus 在顶部工具栏挂载 [镜头装配] 下拉菜单按钮（相机导入 / AI 测距 / 渲染分层）"""
     _ensure_cam_workflow_loaded()
     menus = unreal.ToolMenus.get()
 
@@ -77,30 +120,71 @@ def register_toolbar_button():
         return
 
     section_name = unreal.Name("CamPipelineSection")
+    combo_name = unreal.Name("OpenCamImporterBtn")
+    sub_menu_name = unreal.Name(f"{toolbar.menu_name}.OpenCamImporterBtn")
 
-    # 清理旧版本曾经挂载在顶部工具栏的多余 [底板测距 / 配置环境] 按钮
-    try:
-        menus.remove_entry(toolbar.menu_name, section_name, unreal.Name("MeasureImagePlateBtn"))
-    except Exception:
-        pass
+    # 清理旧版本/重加载遗留的按钮和子菜单项，保证幂等注册
+    for old_name in ("MeasureImagePlateBtn", "OpenCamImporterBtn"):
+        try:
+            menus.remove_entry(toolbar.menu_name, section_name, unreal.Name(old_name))
+        except Exception:
+            pass
+    if hasattr(menus, "remove_menu"):
+        try:
+            menus.remove_menu(sub_menu_name)
+        except Exception:
+            pass
 
-    # 仅保留唯一主按钮：镜头装配
-    entry = unreal.ToolMenuEntry(
-        name=unreal.Name("OpenCamImporterBtn"),
-        type=unreal.MultiBlockType.TOOL_BAR_BUTTON
+    combo_type = getattr(
+        unreal.MultiBlockType,
+        "TOOL_BAR_COMBO_BUTTON",
+        unreal.MultiBlockType.TOOL_BAR_BUTTON,
     )
-    entry.set_label(unreal.Text("镜头装配"))
-    entry.set_tool_tip(unreal.Text("点击打开 Maya 镜头交付与自动化组装面板"))
-    entry.set_string_command(
-        type=unreal.ToolMenuStringCommandType.PYTHON,
-        custom_type="",
-        string="import init_unreal; init_unreal.open_cam_importer_widget()"
+    combo_entry = unreal.ToolMenuEntry(
+        name=combo_name,
+        type=combo_type,
     )
-    entry.set_icon(unreal.Name("EditorStyle"), unreal.Name("ClassIcon.CineCameraActor"))
-    toolbar.add_menu_entry(section_name, entry)
+    combo_entry.set_label(unreal.Text("镜头装配"))
+    combo_entry.set_tool_tip(unreal.Text("点击选择：相机导入 / AI 测距 / 渲染分层"))
+    combo_entry.set_icon(unreal.Name("EditorStyle"), unreal.Name("ClassIcon.CineCameraActor"))
+    toolbar.add_menu_entry(section_name, combo_entry)
+
+    if hasattr(menus, "register_menu") and hasattr(unreal, "MultiBoxType"):
+        sub_menu = menus.register_menu(
+            sub_menu_name,
+            unreal.Name(),
+            unreal.MultiBoxType.MENU,
+            False,
+        )
+    else:
+        sub_menu = menus.extend_menu(sub_menu_name)
+
+    if sub_menu:
+        menu_section = unreal.Name("CamWorkflowActions")
+        if hasattr(sub_menu, "add_section"):
+            sub_menu.add_section(menu_section, unreal.Text("镜头工作流"))
+        item_type = getattr(
+            unreal.MultiBlockType,
+            "MENU_ENTRY",
+            unreal.MultiBlockType.TOOL_BAR_BUTTON,
+        )
+        for item_name, label, tip, icon_name, py_cmd in _TOOLBAR_MENU_ACTIONS:
+            item = unreal.ToolMenuEntry(
+                name=unreal.Name(item_name),
+                type=item_type,
+            )
+            item.set_label(unreal.Text(label))
+            item.set_tool_tip(unreal.Text(tip))
+            item.set_icon(unreal.Name("EditorStyle"), unreal.Name(icon_name))
+            item.set_string_command(
+                type=unreal.ToolMenuStringCommandType.PYTHON,
+                custom_type="",
+                string=py_cmd,
+            )
+            sub_menu.add_menu_entry(menu_section, item)
 
     menus.refresh_all_widgets()
-    print("[CamWorkflowTools] 顶部工具栏主按钮 [镜头装配] 已挂载！")
+    print("[CamWorkflowTools] 顶部工具栏主按钮 [镜头装配] 下拉菜单已挂载！")
 
 
 try:

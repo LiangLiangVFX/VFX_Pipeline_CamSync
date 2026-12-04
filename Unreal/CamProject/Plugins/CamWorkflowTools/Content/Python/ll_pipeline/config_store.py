@@ -20,23 +20,31 @@ except ImportError:
 from .runtime_state import get_runtime_state, log_warn
 
 _CONFIG_PATH_OVERRIDE = None
+_RESOLVED_UE_CONFIG_PATH = ""
 
 
 def set_config_file_path_override(path_str):
     """允许测试或外部调用指定自定义配置文件路径，并重置缓存"""
-    global _CONFIG_PATH_OVERRIDE
+    global _CONFIG_PATH_OVERRIDE, _RESOLVED_UE_CONFIG_PATH
     state = get_runtime_state()
     with state.config_lock:
         _CONFIG_PATH_OVERRIDE = os.path.normpath(path_str) if path_str else None
+        _RESOLVED_UE_CONFIG_PATH = ""
         _reset_cache_unlocked()
 
 
 def get_config_file_path():
+    """解析配置文件路径（仅允许主线程查询 unreal.Paths 并缓存，避免后台线程跨线程调用 Unreal API）"""
+    global _RESOLVED_UE_CONFIG_PATH
     if _CONFIG_PATH_OVERRIDE:
         return _CONFIG_PATH_OVERRIDE
-    if unreal is not None:
+    if _RESOLVED_UE_CONFIG_PATH:
+        return _RESOLVED_UE_CONFIG_PATH
+    if unreal is not None and threading.current_thread() is threading.main_thread():
         try:
-            return os.path.normpath(os.path.join(unreal.Paths.project_saved_dir(), "UECamWorkflowConfig.json"))
+            resolved = os.path.normpath(os.path.join(unreal.Paths.project_saved_dir(), "UECamWorkflowConfig.json"))
+            _RESOLVED_UE_CONFIG_PATH = resolved
+            return resolved
         except Exception:
             pass
     return os.path.normpath(os.path.join(os.getcwd(), "Saved", "UECamWorkflowConfig.json"))

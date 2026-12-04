@@ -10,6 +10,7 @@ import os
 import sys
 import time
 import ctypes
+import threading
 
 try:
     import unreal  # type: ignore[import-not-found]
@@ -20,8 +21,13 @@ from .runtime_state import get_runtime_state, log_warn
 from .ue_helpers import is_dir_accessible_fast
 from . import config_store
 
-UNIFIED_TICK_VER = "5.12_unified"
+UNIFIED_TICK_VER = "5.13_unified"
 TK_GC_HOOK_VER = "5.12"
+
+
+def is_main_thread():
+    """判断当前是否处于 Python 主线程（即 UE GameThread）"""
+    return threading.current_thread() is threading.main_thread()
 
 
 # =========================================================================
@@ -317,23 +323,28 @@ def enable_windows_dark_titlebar_and_pure_icon(tk_win, set_icon=True, icon_cache
 # 延迟动作队列、安全定时器与唯一合并 Slate Tick 调度泵
 # =========================================================================
 def defer_tk_action(fn):
-    """将 UI 动作延后至下一帧 Slate Tick 顶层执行，避开 Tkinter 回调栈内 tcl_tstate==NULL 崩溃"""
+    """将 UI 动作延后至下一帧 Slate Tick 顶层执行（线程安全入队；绝不从后台线程调用 Unreal API）"""
     if not callable(fn):
         return
-    q = getattr(sys, "_LL_DEFERRED_TK_ACTIONS", None)
-    if q is None:
-        q = []
-        sys._LL_DEFERRED_TK_ACTIONS = q
-    q.append(fn)
-    ensure_unified_tick_pump_active()
+    state = get_runtime_state()
+    with state.ui_lock:
+        q = getattr(sys, "_LL_DEFERRED_TK_ACTIONS", None)
+        if q is None:
+            q = []
+            sys._LL_DEFERRED_TK_ACTIONS = q
+        q.append(fn)
+    if is_main_thread():
+        ensure_unified_tick_pump_active()
 
 
 def flush_deferred_tk_actions():
-    q = getattr(sys, "_LL_DEFERRED_TK_ACTIONS", None)
-    if not q:
-        return
-    batch = list(q)
-    q.clear()
+    state = get_runtime_state()
+    with state.ui_lock:
+        q = getattr(sys, "_LL_DEFERRED_TK_ACTIONS", None)
+        if not q:
+            return
+        batch = list(q)
+        q.clear()
     for fn in batch:
         try:
             fn()
@@ -348,7 +359,8 @@ def schedule_ui_timer(timer_key, delay_sec, fn):
     state = get_runtime_state()
     with state.ui_lock:
         state.ui_timers[str(timer_key)] = (time.monotonic() + max(0.0, float(delay_sec)), fn)
-    ensure_unified_tick_pump_active()
+    if is_main_thread():
+        ensure_unified_tick_pump_active()
 
 
 def cancel_ui_timer(timer_key):
@@ -376,7 +388,7 @@ def flush_due_ui_timers():
 
 def _unregister_legacy_tick_handles():
     """清理旧版双 Tick 句柄，确保升级/热重载后仅保留唯一合并调度器"""
-    if unreal is None:
+    if unreal is None or not is_main_thread():
         return
     for legacy_attr in ("_LL_RENDER_TICK_HANDLE", "_LL_DIST_SLATE_TICK_HANDLE"):
         old_h = getattr(sys, legacy_attr, None)
@@ -416,7 +428,8 @@ def _unified_slate_tick_pump(delta_time):
     with state.ui_lock:
         panels_items = list(state.ui_panels.items())
         has_timers = bool(state.ui_timers)
-    has_deferred = bool(getattr(sys, "_LL_DEFERRED_TK_ACTIONS", None))
+        has_deferred = bool(getattr(sys, "_LL_DEFERRED_TK_ACTIONS", None))
+        bg_inflight = int(getattr(state, "bg_ui_jobs_inflight", 0) or 0)
 
     # 检查是否存在活跃的子弹窗（保证主面板最小化时，审核/批量等子窗及延迟队列仍能被正常驱动）
     active_subdialog = None
@@ -434,8 +447,8 @@ def _unified_slate_tick_pump(delta_time):
             except Exception:
                 pass
 
-    if not panels_items and not has_timers and not has_deferred and active_subdialog is None:
-        # 所有面板及子窗都已关闭且无待处理任务时自动注销空闲 Tick
+    if not panels_items and not has_timers and not has_deferred and bg_inflight <= 0 and active_subdialog is None:
+        # 所有面板及子窗都已关闭、且无在途后台 UI 任务与待处理动作时自动注销空闲 Tick
         cur_h = getattr(sys, "_LL_UNIFIED_TK_TICK_HANDLE", None)
         if cur_h is not None and unreal is not None:
             try:
@@ -515,13 +528,14 @@ def _unified_slate_tick_pump(delta_time):
 
 
 def ensure_unified_tick_pump_active():
-    if unreal is None:
-        return
+    """确保统一 Slate Tick 调度器已在主线程激活（严禁在后台线程调用 unreal.register_slate_post_tick_callback）"""
+    if unreal is None or not is_main_thread():
+        return False
     _unregister_legacy_tick_handles()
     cur_h = getattr(sys, "_LL_UNIFIED_TK_TICK_HANDLE", None)
     cur_ver = getattr(sys, "_LL_UNIFIED_TK_VER", "")
     if cur_h is not None and cur_ver == UNIFIED_TICK_VER:
-        return
+        return True
     if cur_h is not None:
         try:
             unreal.unregister_slate_post_tick_callback(cur_h)
@@ -531,8 +545,44 @@ def ensure_unified_tick_pump_active():
     try:
         sys._LL_UNIFIED_TK_TICK_HANDLE = unreal.register_slate_post_tick_callback(_unified_slate_tick_pump)
         sys._LL_UNIFIED_TK_VER = UNIFIED_TICK_VER
+        return True
     except Exception as exc:
         log_warn("TkUIKit", f"注册统一 Slate Tick 失败: {exc}")
+        return False
+
+
+def spawn_bg_ui_worker(worker_fn, name=None):
+    """
+    安全启动会回传 UI 刷新的后台守护线程：
+    1. 启动前于主线程确保统一 Slate Tick 泵已激活；
+    2. 全程追踪 bg_ui_jobs_inflight，防止窗口关闭时 Tick 句柄被提前注销导致竞态崩溃。
+    """
+    if not callable(worker_fn):
+        return None
+    if is_main_thread():
+        ensure_unified_tick_pump_active()
+
+    state = get_runtime_state()
+    with state.ui_lock:
+        state.bg_ui_jobs_inflight = int(getattr(state, "bg_ui_jobs_inflight", 0) or 0) + 1
+
+    def _runner():
+        try:
+            worker_fn()
+        finally:
+            with state.ui_lock:
+                cur = int(getattr(state, "bg_ui_jobs_inflight", 0) or 0)
+                state.bg_ui_jobs_inflight = max(0, cur - 1)
+
+    t = threading.Thread(target=_runner, name=name, daemon=True)
+    try:
+        t.start()
+        return t
+    except Exception:
+        with state.ui_lock:
+            cur = int(getattr(state, "bg_ui_jobs_inflight", 0) or 0)
+            state.bg_ui_jobs_inflight = max(0, cur - 1)
+        raise
 
 
 def register_panel(panel_key, win, on_poll=None, poll_interval_fn=None):
@@ -565,9 +615,21 @@ def _resolve_safe_initial_dir(candidate_dir=""):
     return ""
 
 
+def _pick_visible_dialog_parent(*sys_attrs):
+    for attr in sys_attrs:
+        cand = getattr(sys, attr, None)
+        if cand is not None:
+            try:
+                if cand.winfo_exists() and cand.state() == "normal":
+                    return cand
+            except Exception:
+                pass
+    return None
+
+
 def ask_directory_safe(parent=None, title="选择文件夹", initialdir=""):
     from tkinter import filedialog
-    target_parent = parent or getattr(sys, "_LL_RENDER_TK_WIN", None) or getattr(sys, "_LL_PLATE_DIST_WIN", None) or acquire_shared_tk_root()
+    target_parent = parent or _pick_visible_dialog_parent("_LL_RENDER_TK_WIN", "_LL_PLATE_DIST_WIN") or acquire_shared_tk_root()
     init_d = _resolve_safe_initial_dir(initialdir)
     prev_exec = getattr(sys, "_LL_IS_EXECUTING_ACTION", False)
     sys._LL_IS_EXECUTING_ACTION = True
@@ -588,7 +650,7 @@ def ask_directory_safe(parent=None, title="选择文件夹", initialdir=""):
 
 def ask_openfilename_safe(parent=None, title="选择文件", filetypes=None, initialdir=""):
     from tkinter import filedialog
-    target_parent = parent or getattr(sys, "_LL_PLATE_DIST_WIN", None) or getattr(sys, "_LL_RENDER_TK_WIN", None) or acquire_shared_tk_root()
+    target_parent = parent or _pick_visible_dialog_parent("_LL_PLATE_DIST_WIN", "_LL_RENDER_TK_WIN") or acquire_shared_tk_root()
     init_d = _resolve_safe_initial_dir(initialdir)
     prev_exec = getattr(sys, "_LL_IS_EXECUTING_ACTION", False)
     sys._LL_IS_EXECUTING_ACTION = True
