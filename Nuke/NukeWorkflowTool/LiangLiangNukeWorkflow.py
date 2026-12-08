@@ -171,6 +171,129 @@ class LiangLiangNukePipeline(object):
         except Exception:
             return None
 
+    def _create_despill_group(self, node_name, input_node=None, xpos=0, ypos=0, default_screen="blue"):
+        """
+        构建零外部依赖的纯原生 Nuke 去溢色 (Despill) Group 节点：
+        - 内部仅使用 Input / Expression / Output 原生节点，无外部 .gizmo 依赖
+        - 默认采用蓝幕 (Blue) 模式并按 Rec.709 亮度权重还原边缘亮度，同时支持绿幕与直通切换
+        - 只作用于未预乘 RGB，完整保留上游或后续拷入的 Alpha 通道
+        """
+        for n in nuke.selectedNodes():
+            n.setSelected(False)
+
+        grp = nuke.createNode("Group", inpanel=False)
+        grp.setName(node_name)
+        grp['tile_color'].setValue(0x2d6aa6ff)
+        grp['label'].setValue("[value screen_type]\n去溢色 (Despill)")
+
+        grp.addKnob(nuke.Tab_Knob("despill_tab", "去溢色 (Despill)"))
+
+        screen_idx = 0
+        if str(default_screen).lower() == "green":
+            screen_idx = 1
+        elif str(default_screen).lower() == "bypass":
+            screen_idx = 2
+
+        k_screen = nuke.Enumeration_Knob("screen_type", "屏幕类型", [
+            "蓝幕 (Blue)",
+            "绿幕 (Green)",
+            "直通关闭 (Bypass)"
+        ])
+        k_screen.setValue(screen_idx)
+        k_screen.setTooltip("选择抠像背景幕布颜色；若为非绿/蓝幕实拍素材，可切至「直通关闭 (Bypass)」")
+        grp.addKnob(k_screen)
+
+        k_algo = nuke.Enumeration_Knob("despill_algo", "去溢色算法", [
+            "均值平衡 (推荐发丝)",
+            "高保真保蓝绿 (Max)",
+            "强力抑制 (Min)"
+        ])
+        k_algo.setValue(0)
+        k_algo.setTooltip("均值平衡：发丝自然、不伤肤色；Max：仅切纯溢色，保蓝/绿衣物；Min：强力去蓝/绿边")
+        grp.addKnob(k_algo)
+
+        k_bal = nuke.Double_Knob("balance", "通道平衡 (Balance)")
+        k_bal.setRange(0.0, 1.0)
+        k_bal.setValue(0.5)
+        k_bal.setTooltip("蓝幕下：往右(1.0)偏向红色参考(护肤色)，往左(0.0)偏向绿色参考；绿幕下：往右偏向红色，往左偏向蓝色")
+        grp.addKnob(k_bal)
+
+        k_gain = nuke.Double_Knob("spill_gain", "溢色阈值增益 (Gain)")
+        k_gain.setRange(0.5, 2.0)
+        k_gain.setValue(1.0)
+        k_gain.setTooltip("大于 1.0 会压低去溢阈值，进一步清除发丝边缘的轻微泛蓝/泛绿")
+        grp.addKnob(k_gain)
+
+        k_mix = nuke.Double_Knob("despill_mix", "去溢色强度 (Strength)")
+        k_mix.setRange(0.0, 1.0)
+        k_mix.setValue(1.0)
+        k_mix.setTooltip("控制整体去溢色混合强度 (0=不处理, 1=完全去溢)")
+        grp.addKnob(k_mix)
+
+        k_luma = nuke.Double_Knob("luma_restore", "亮度补偿 (Luma Restore)")
+        k_luma.setRange(0.0, 2.0)
+        k_luma.setValue(1.0)
+        k_luma.setTooltip("按 Rec.709 亮度权重补回被压暗的边缘亮度（默认 1.0 等亮度还原，防止蓝/绿幕发丝发黑）")
+        grp.addKnob(k_luma)
+
+        k_rep_col = nuke.Color_Knob("replace_color", "边缘替色 (Replace Color)")
+        k_rep_col.setValue([0.18, 0.18, 0.18])
+        k_rep_col.setTooltip("可选：配合下方「替色强度」将溢色区域染向背景光色，帮助发丝融入 UE 场景")
+        grp.addKnob(k_rep_col)
+
+        k_rep_mix = nuke.Double_Knob("replace_mix", "替色强度 (Replace Mix)")
+        k_rep_mix.setRange(0.0, 1.0)
+        k_rep_mix.setValue(0.0)
+        k_rep_mix.setTooltip("大于 0 时，将溢色区域额外染向「边缘替色」")
+        grp.addKnob(k_rep_mix)
+
+        k_preview = nuke.Boolean_Knob("preview_spill_matte", "查看溢色遮罩 (Spill Matte)")
+        k_preview.setValue(False)
+        k_preview.setTooltip("开启后直接在 RGB 中预览被压掉的溢色范围（Alpha 通道始终保持原样）")
+        grp.addKnob(k_preview)
+
+        grp.begin()
+        try:
+            inp = nuke.nodes.Input(name="Input1")
+            expr = nuke.nodes.Expression(name="Expr_Despill")
+            expr.setInput(0, inp)
+            expr['temp_name0'].setValue("other1")
+            expr['temp_expr0'].setValue("r")
+            expr['temp_name1'].setValue("other2")
+            expr['temp_expr1'].setValue("parent.screen_type == 0 ? g : b")
+            expr['temp_name2'].setValue("limit")
+            expr['temp_expr2'].setValue(
+                "max(0, parent.despill_algo == 0 ? (other1 * parent.balance + other2 * (1 - parent.balance)) : "
+                "(parent.despill_algo == 1 ? max(other1 * min(parent.balance * 2, 1), other2 * min((1 - parent.balance) * 2, 1)) : "
+                "(parent.balance >= 0.5 ? min(other1, other2) + (other1 - min(other1, other2)) * (parent.balance - 0.5) * 2 : "
+                "min(other1, other2) + (other2 - min(other1, other2)) * (0.5 - parent.balance) * 2)))"
+            )
+            expr['temp_name3'].setValue("spill")
+            expr['temp_expr3'].setValue(
+                "parent.screen_type == 2 ? 0 : max(0, (parent.screen_type == 0 ? b : g) - limit / max(parent.spill_gain, 0.001)) * parent.despill_mix"
+            )
+            add_expr = "spill * ((parent.screen_type == 0 ? 0.0722 : 0.7152) * parent.luma_restore)"
+            expr['expr0'].setValue(
+                f"parent.preview_spill_matte ? spill : (r + {add_expr} + spill * parent.replace_mix * parent.replace_color.r)"
+            )
+            expr['expr1'].setValue(
+                f"parent.preview_spill_matte ? spill : ((parent.screen_type == 1 ? g - spill : g) + {add_expr} + spill * parent.replace_mix * parent.replace_color.g)"
+            )
+            expr['expr2'].setValue(
+                f"parent.preview_spill_matte ? spill : ((parent.screen_type == 0 ? b - spill : b) + {add_expr} + spill * parent.replace_mix * parent.replace_color.b)"
+            )
+            expr['expr3'].setValue("a")
+
+            out = nuke.nodes.Output(name="Output1")
+            out.setInput(0, expr)
+        finally:
+            grp.end()
+
+        if input_node is not None:
+            grp.setInput(0, input_node)
+        grp.setXYpos(xpos, ypos)
+        return grp
+
     # =========================================================================
     # 模块 1 (最左 X: -60 ~ 580)：实拍预处理与输出UE底板
     # =========================================================================
@@ -184,7 +307,8 @@ class LiangLiangNukePipeline(object):
                 return
             for name in ["Read_Plate", "Colorspace_LogC_to_Linear", "ColorMode_Switch",
                          "Holdout_Roto_KEEP", "Blur_InM", "Garbage_Roto_REMOVE", "Blur_OutM",
-                         "Keyer_Alpha", "Copy_Alpha", "Premult_Plate", "Write_Final_PNG", "Backdrop_PlatePrep"]:
+                         "Keyer_Alpha", "Copy_Alpha", "Despill_Plate", "Premult_Plate",
+                         "Write_Final_PNG", "Backdrop_PlatePrep"]:
                 n = nuke.toNode(name)
                 if n:
                     nuke.delete(n)
@@ -337,10 +461,14 @@ class LiangLiangNukePipeline(object):
         copy_alpha['to0'].setValue("rgba.alpha")
         copy_alpha.setXYpos(0, 220)
 
+        despill_plate = self._create_despill_group(
+            "Despill_Plate", input_node=copy_alpha, xpos=0, ypos=300, default_screen="blue"
+        )
+
         premult = nuke.createNode("Premult", inpanel=False)
         premult.setName("Premult_Plate")
-        premult.setInput(0, copy_alpha)
-        premult.setXYpos(0, 320)
+        premult.setInput(0, despill_plate)
+        premult.setXYpos(0, 390)
 
         png_out_pattern = f"{target_bg_dir}/bg_{shot}_####.png"
         write_ue = nuke.createNode("Write", inpanel=False)
@@ -362,7 +490,7 @@ class LiangLiangNukePipeline(object):
         write_ue['afterRender'].setValue(open_script)
         btn_open = nuke.PyScript_Knob("btn_open_bg_dir", "  📂 打开输出文件夹  ", open_script)
         write_ue.addKnob(btn_open)
-        write_ue.setXYpos(0, 420)
+        write_ue.setXYpos(0, 470)
 
         bd = nuke.createNode("BackdropNode", inpanel=False)
         bd.setName("Backdrop_PlatePrep")
@@ -1732,6 +1860,67 @@ class LiangLiangNukePipeline(object):
         read_fg.setXYpos(fallback_x, fallback_y)
         return read_fg
 
+    def _attach_fg_comp_nodes(self, cur_comp_pipe, fg_pipe, trunk_x, over_y):
+        """
+        在前景连入 Merge_Comp_Over 前挂载非破坏式融合节点：
+        fg_pipe -> Grade_FG_Match (带一键采样匹配 UE 背景按钮) -> LightWrap_FG -> Merge_Comp_Over
+        两者均位于 Backdrop_UE_Comp 左侧列，可随时按 D 禁用或单独删除。
+        """
+        fg_col_x = trunk_x - 150
+        if fg_pipe is not None and fg_pipe.name() == "Read_Exported_PNG":
+            fg_pipe.setXYpos(fg_col_x, over_y - 210)
+
+        grade_fg = nuke.createNode("Grade", inpanel=False)
+        grade_fg.setName("Grade_FG_Match")
+        if fg_pipe is not None:
+            grade_fg.setInput(0, fg_pipe)
+        grade_fg['unpremult'].setValue("rgba.alpha")
+        grade_fg['white_clamp'].setValue(False)
+        grade_fg['label'].setValue("前景调色匹配 (黑白场/色温)\n可进面板点「一键匹配 UE 色调」")
+        grade_fg.setXYpos(fg_col_x, over_y - 105)
+
+        grade_fg.addKnob(nuke.Tab_Knob("fg_match_tab", "一键匹配 UE 色调"))
+        btn_auto = nuke.PyScript_Knob(
+            "btn_auto_match_ue",
+            "  ⚡ 一键按当前帧匹配 UE 背景色调  ",
+            "import LiangLiangNukeWorkflow; LiangLiangNukeWorkflow.auto_match_fg_to_ue_bg(nuke.thisNode())"
+        )
+        btn_auto.setTooltip("自动采样当前帧前景与 UE 背景的暗部/平均色调，温和设置 lift / gain 并以 mix=0.45 混合")
+        grade_fg.addKnob(btn_auto)
+
+        btn_reset = nuke.PyScript_Knob(
+            "btn_reset_fg_match",
+            "  ↺ 重置为直通  ",
+            "import LiangLiangNukeWorkflow; LiangLiangNukeWorkflow.reset_fg_match_grade(nuke.thisNode())"
+        )
+        btn_reset.setTooltip("将 Grade_FG_Match 的所有调色参数恢复为默认直通")
+        grade_fg.addKnob(btn_reset)
+
+        light_wrap = nuke.createNode("LightWrap", inpanel=False)
+        light_wrap.setName("LightWrap_FG")
+        light_wrap.setInput(0, grade_fg)       # Input 0 = A (前景)
+        light_wrap.setInput(1, cur_comp_pipe)  # Input 1 = B (UE 背景)
+        for k_name, k_val in (
+            ("FGBlur", 3.0),
+            ("Diffuse", 12.0),
+            ("BGBlur", 10.0),
+            ("Intensity", 3.0),
+            ("LumaTolerance", 0.08),
+            ("Saturation", 0.85),
+        ):
+            if k_name in light_wrap.knobs():
+                light_wrap[k_name].setValue(k_val)
+        light_wrap['label'].setValue("UE 环境溢光包裹\n可调 Intensity 或按 D 开关")
+        light_wrap.setXYpos(fg_col_x, over_y)
+
+        final_merge = nuke.createNode("Merge2", inpanel=False)
+        final_merge['operation'].setValue("over")
+        final_merge.setInput(0, cur_comp_pipe)
+        final_merge.setInput(1, light_wrap)
+        final_merge.setName("Merge_Comp_Over")
+        final_merge.setXYpos(trunk_x, over_y)
+        return final_merge
+
     def _apply_version_dialog_result(self, res, current_state, allow_auto_rebuild_on_mode_change=True):
         """统一执行单级版本弹窗结果：默认原地更新全部层（含 ID/Material），结构变化或勾选重建时重建"""
         if not res:
@@ -1956,6 +2145,7 @@ class LiangLiangNukePipeline(object):
                 if not nuke.ask("⚠️ 检测到当前工程已存在「UE 预合成」节点！\n\n是否清除旧节点并重新构建？"):
                     return
             for name in ["Read_UE_BG", "TimeOffset_UE_BG", "Grade_UE_BG", "ColorCorrect_UE_BG",
+                         "Grade_FG_Match", "LightWrap_FG",
                          "Merge_Comp_Over", "HorizonWriteNode", "Read_Exported_PNG",
                          "Read_Actor_ID", "TimeOffset_Actor_ID", "Cryptomatte_Actor",
                          "Read_Material_ID", "TimeOffset_Material_ID", "Dot_Material_ID",
@@ -1968,8 +2158,9 @@ class LiangLiangNukePipeline(object):
                     nuke.delete(n)
             # 仅清理模块3和模块4区域节点，绝不误伤左侧 AI 模块与实拍模块
             ai_protected = {"Read_MatAnyone2_Alpha", "Shuffle_AI_Alpha", "Grade_AI_Hair",
-                            "FilterErode_AI_Edge", "Blur_AI_Edge", "Copy_MatAnyone2_Alpha",
-                            "Premult_MatAnyone2", "Read_AI_RVM_Plate", "Read_Plate", "Write_Final_PNG"}
+                            "FilterErode_AI_Edge", "Blur_AI_Edge", "Despill_AI", "Copy_MatAnyone2_Alpha",
+                            "Premult_MatAnyone2", "Read_AI_RVM_Plate", "Read_Plate", "Despill_Plate",
+                            "Write_Final_PNG"}
             for n in nuke.allNodes():
                 if n.name() not in ai_protected and n.xpos() >= 700:
                     if any(n.name().startswith(p) for p in ["Merge_Plus_", "Merge_Screen_", "Keyer_Fog_", "Grade_", "TimeOffset_", "Read_"]):
@@ -2042,14 +2233,8 @@ class LiangLiangNukePipeline(object):
             over_y = 330
 
             # 自动优先连接 Premult_MatAnyone2 (如果走了 AI 模块)
-            fg_pipe = self._find_best_foreground_premult(shot, workarea_dir, trunk_x - 140, over_y)
-
-            final_merge = nuke.createNode("Merge2", inpanel=False)
-            final_merge['operation'].setValue("over")
-            final_merge.setInput(0, cur_comp_pipe)
-            final_merge.setInput(1, fg_pipe)
-            final_merge.setName("Merge_Comp_Over")
-            final_merge.setXYpos(trunk_x, over_y)
+            fg_pipe = self._find_best_foreground_premult(shot, workarea_dir, trunk_x - 150, over_y - 210)
+            final_merge = self._attach_fg_comp_nodes(cur_comp_pipe, fg_pipe, trunk_x, over_y)
 
             preview_dir = os.path.normpath(os.path.join(default_render_dir, "..", "preview")).replace('\\', '/')
             if not os.path.exists(preview_dir):
@@ -2096,7 +2281,12 @@ class LiangLiangNukePipeline(object):
             self._update_watermark_position()
             nuke.scriptSave()
 
-            nuke.message(f"【✅ 单层预合成网络构建完成】\n\n版本: [{detected_version}]\n前景已自动连接: [{fg_pipe.name()}]\nHorizonWriteNode 后已自动挂载 Viewer1。")
+            nuke.message(
+                f"【✅ 单层预合成网络构建完成】\n\n"
+                f"版本: [{detected_version}]\n"
+                f"前景已自动连接: [{fg_pipe.name()}] -> [Grade_FG_Match] -> [LightWrap_FG]\n"
+                f"HorizonWriteNode 后已自动挂载 Viewer1。"
+            )
 
         # 多层分支
         else:
@@ -2214,14 +2404,8 @@ class LiangLiangNukePipeline(object):
 
             over_y = cur_trunk_y + 160
             # 自动优先连接 Premult_MatAnyone2 (如果走了 AI 模块)
-            fg_pipe = self._find_best_foreground_premult(shot, workarea_dir, trunk_x - 140, over_y)
-
-            final_merge = nuke.createNode("Merge2", inpanel=False)
-            final_merge['operation'].setValue("over")
-            final_merge.setInput(0, cur_pipe_node)
-            final_merge.setInput(1, fg_pipe)
-            final_merge.setName("Merge_Comp_Over")
-            final_merge.setXYpos(trunk_x, over_y)
+            fg_pipe = self._find_best_foreground_premult(shot, workarea_dir, trunk_x - 150, over_y - 210)
+            final_merge = self._attach_fg_comp_nodes(cur_pipe_node, fg_pipe, trunk_x, over_y)
 
             preview_dir = os.path.normpath(os.path.join(default_render_dir, "..", "preview")).replace('\\', '/')
             if not os.path.exists(preview_dir):
@@ -2268,7 +2452,12 @@ class LiangLiangNukePipeline(object):
             self._update_watermark_position()
             nuke.scriptSave()
 
-            nuke.message(f"【✅ 多层预合成网络构建完成】\n\n版本: [{detected_version}]\n前景已自动连接: [{fg_pipe.name()}]\nHorizonWriteNode 后已自动挂载 Viewer1。")
+            nuke.message(
+                f"【✅ 多层预合成网络构建完成】\n\n"
+                f"版本: [{detected_version}]\n"
+                f"前景已自动连接: [{fg_pipe.name()}] -> [Grade_FG_Match] -> [LightWrap_FG]\n"
+                f"HorizonWriteNode 后已自动挂载 Viewer1。"
+            )
 
 
 # =========================================================================
@@ -2373,7 +2562,7 @@ class AIMattingDispatcher(object):
         """
         在「实拍预处理」右侧 (X: 680 ~ 1240) 构建纯净无 Roto 硬边的 AI 发丝级抠像模块：
         - 去掉 Roto 节点，保留 Read -> Shuffle -> Grade -> FilterErode -> Blur 柔边微调链
-        - B 端通过正交拐点 Dot_AI_MainB 承接左侧实拍预处理的 Copy_Alpha
+        - B 端通过正交拐点 Dot_AI_MainB 承接左侧实拍预处理的 Copy_Alpha，并经 Despill_AI 做蓝/绿幕去溢色
         - 自动把 Merge_Comp_Over (单/多层 UE 预合成) 前景连过来，并在 HorizonWriteNode 后接 Viewer1
         """
         alpha_pat, a_first, a_last = self._detect_sequence_pattern(roto_dir, prefix_filter=f"{prefix_str}_alpha_", ext=".png")
@@ -2400,6 +2589,7 @@ class AIMattingDispatcher(object):
             "Grade_AI_Hair",
             "FilterErode_AI_Edge",
             "Blur_AI_Edge",
+            "Despill_AI",
             "Copy_MatAnyone2_Alpha",
             "Premult_MatAnyone2",
             "Dot_AI_MainB",
@@ -2474,28 +2664,34 @@ class AIMattingDispatcher(object):
         blur_edge.setXYpos(branch_x, 320)
 
         # =====================================================================
-        # 4. 构建 B 端主干汇合点：Dot_AI_MainB -> Copy_MatAnyone2_Alpha -> Premult_MatAnyone2
+        # 4. 构建 B 端主干汇合点：Dot_AI_MainB -> Despill_AI -> Copy_MatAnyone2_Alpha -> Premult_MatAnyone2
         # =====================================================================
+        pipe_helper = LiangLiangNukePipeline()
+
         dot_b = nuke.createNode("Dot", inpanel=False)
         dot_b.setName("Dot_AI_MainB")
         if b_stream_node:
             dot_b.setInput(0, b_stream_node)
         dot_b.setXYpos(base_x + 34, 224)  # 与左侧 Copy_Alpha (Y=220) 水平正交对齐
 
+        despill_ai = pipe_helper._create_despill_group(
+            "Despill_AI", input_node=dot_b, xpos=base_x, ypos=285, default_screen="blue"
+        )
+
         cp = nuke.createNode("Copy", inpanel=False)
         cp.setName("Copy_MatAnyone2_Alpha")
-        cp.setInput(0, dot_b)       # B 端：承接 Copy_Alpha (保留上方色彩模式判断)
+        cp.setInput(0, despill_ai)  # B 端：先去溢色（保留上方色彩模式判断），再拷入 AI Alpha
         cp.setInput(1, blur_edge)   # A 端：连入精修后的 AI Alpha
         cp['from0'].setValue("rgba.alpha")
         cp['to0'].setValue("rgba.alpha")
         cp['label'].setValue(f"拷入 {engine_title} Alpha")
-        cp.setXYpos(base_x, 314)
+        cp.setXYpos(base_x, 365)
 
         pm = nuke.createNode("Premult", inpanel=False)
         pm.setName("Premult_MatAnyone2")
         pm.setInput(0, cp)
         pm['label'].setValue("AI 发丝抠像最终预乘输出")
-        pm.setXYpos(base_x, 405)
+        pm.setXYpos(base_x, 440)
 
         # =====================================================================
         # 5. 创建 Backdrop_MatAnyone2 背板（排在模块 1 右侧、模块 3 左侧）
@@ -2504,7 +2700,7 @@ class AIMattingDispatcher(object):
         bd.setName("Backdrop_MatAnyone2")
         bd['label'].setValue(
             f"<center><b><font size='4' color='#58a6ff'>【AI 抠像与修补模块】{engine_title} 发丝级</font></b></center>\n"
-            "• <b>B 端主干</b>：承接左侧 [Copy_Alpha]（保留素材色彩空间判断）\n"
+            "• <b>B 端主干</b>：承接左侧 [Copy_Alpha] -> [Despill_AI] (默认蓝幕去溢色，支持切绿幕/直通)\n"
             "• <b>A 端精修</b>：Grade (提亮发丝) -> FilterErode (正数缩边/负数扩边) -> Blur (柔化)，不调即原样直通"
         )
         bd['note_font_size'].setValue(13)
@@ -2521,18 +2717,29 @@ class AIMattingDispatcher(object):
         write_final = nuke.toNode("Write_Final_PNG")
         if write_final:
             write_final.setInput(0, pm)
-            write_final.setXYpos(base_x, 495)
+            write_final.setXYpos(base_x, 515)
 
-        # 如果右侧已经构建了「UE 预合成主干区」(单层或多层)，自动将 Merge_Comp_Over 前景连到 Premult_MatAnyone2
+        # 如果右侧已经构建了「UE 预合成主干区」(单层或多层)，优先接入 Grade_FG_Match（保留匹配调色与 LightWrap），否则直接接 Merge_Comp_Over
+        grade_fg = nuke.toNode("Grade_FG_Match")
+        lw_fg = nuke.toNode("LightWrap_FG")
         merge_comp = nuke.toNode("Merge_Comp_Over")
-        if merge_comp:
+        if grade_fg:
+            grade_fg.setInput(0, pm)
+            old_exported = nuke.toNode("Read_Exported_PNG")
+            if old_exported:
+                nuke.delete(old_exported)
+        elif lw_fg:
+            lw_fg.setInput(0, pm)
+            old_exported = nuke.toNode("Read_Exported_PNG")
+            if old_exported:
+                nuke.delete(old_exported)
+        elif merge_comp:
             merge_comp.setInput(1, pm)
             old_exported = nuke.toNode("Read_Exported_PNG")
             if old_exported:
                 nuke.delete(old_exported)
 
         # 如果存在 HorizonWriteNode，把 Viewer1 接在 HorizonWriteNode 后面；否则接在 Premult_MatAnyone2 后面
-        pipe_helper = LiangLiangNukePipeline()
         h_write = nuke.toNode("HorizonWriteNode")
         if h_write:
             pipe_helper._connect_viewer1(h_write, xpos=int(h_write.xpos()), ypos=int(h_write.ypos() + 90))
@@ -2545,11 +2752,14 @@ class AIMattingDispatcher(object):
         for n in nuke.allNodes():
             n.setSelected(False)
 
-        comp_status = "已自动连入右侧 [Merge_Comp_Over] 前景端，且 [HorizonWriteNode] 已挂载 [Viewer1]" if merge_comp else "已将 [Write_Final_PNG] 与 [Viewer1] 挂载至 [Premult_MatAnyone2] 下"
+        if grade_fg or lw_fg or merge_comp:
+            comp_status = "已自动连入右侧 [Grade_FG_Match -> LightWrap_FG -> Merge_Comp_Over] 前景端，且 [HorizonWriteNode] 已挂载 [Viewer1]"
+        else:
+            comp_status = "已将 [Write_Final_PNG] 与 [Viewer1] 挂载至 [Premult_MatAnyone2] 下"
         nuke.message(
             f"【✅ {engine_title} 发丝级抠像模块已就绪！】\n\n"
             f"• 模块位置：排布于「实拍预处理」右侧，四大模块从左到右整齐对齐\n"
-            f"• 节点链路：Read -> Shuffle -> Grade -> FilterErode -> Blur -> Copy -> Premult\n"
+            f"• 节点链路：Alpha 链 (Read -> Shuffle -> Grade -> FilterErode -> Blur) + 主干去溢色 (Despill_AI -> Copy -> Premult)\n"
             f"• 合成联动：{comp_status}"
         )
         return True
@@ -3046,6 +3256,145 @@ class AIMattingDispatcher(object):
             out_dir=roto_dir,
             on_success_cb=_on_finished
         )
+
+
+# =========================================================================
+# 前景匹配调色辅助函数（供 Grade_FG_Match 面板按钮直调）
+# =========================================================================
+def reset_fg_match_grade(grade_node=None):
+    """将 Grade_FG_Match 恢复为默认直通参数"""
+    g = grade_node or nuke.toNode("Grade_FG_Match")
+    if not g:
+        return False
+    g['blackpoint'].setValue([0.0, 0.0, 0.0, 0.0])
+    g['whitepoint'].setValue([1.0, 1.0, 1.0, 1.0])
+    g['black'].setValue([0.0, 0.0, 0.0, 0.0])
+    g['white'].setValue([1.0, 1.0, 1.0, 1.0])
+    g['multiply'].setValue([1.0, 1.0, 1.0, 1.0])
+    g['add'].setValue([0.0, 0.0, 0.0, 0.0])
+    g['gamma'].setValue([1.0, 1.0, 1.0, 1.0])
+    g['mix'].setValue(1.0)
+    return True
+
+
+def auto_match_fg_to_ue_bg(grade_node=None, show_dialog=True):
+    """
+    采样当前帧前景 (alpha > 0.5 去预乘) 与 UE 背景的暗部/中间调色彩分布，
+    自动计算温和、安全的黑白场与色温偏移 (lift / gain, 默认 mix=0.45)
+    """
+    g = grade_node or nuke.toNode("Grade_FG_Match")
+    if not g:
+        if show_dialog:
+            nuke.message("未找到 [Grade_FG_Match] 节点。")
+        return False
+
+    fg_src = g.input(0)
+    lw_node = nuke.toNode("LightWrap_FG")
+    merge_node = nuke.toNode("Merge_Comp_Over")
+    bg_src = None
+    if lw_node and lw_node.input(1):
+        bg_src = lw_node.input(1)
+    elif merge_node and merge_node.input(0):
+        bg_src = merge_node.input(0)
+
+    if not fg_src or not bg_src:
+        if show_dialog:
+            nuke.message("⚠️ 未检测到完整的前景或 UE 背景输入，请先确认连线正常。")
+        return False
+
+    w = max(1, int(fg_src.width() or nuke.root().width() or 2048))
+    h = max(1, int(fg_src.height() or nuke.root().height() or 1152))
+    bg_w = max(1, int(bg_src.width() or w))
+    bg_h = max(1, int(bg_src.height() or h))
+
+    cols, rows = 20, 12
+    dx_fg = max(1.0, (w / float(cols + 1)) * 0.4)
+    dy_fg = max(1.0, (h / float(rows + 1)) * 0.4)
+    dx_bg = max(1.0, (bg_w / float(cols + 1)) * 0.4)
+    dy_bg = max(1.0, (bg_h / float(rows + 1)) * 0.4)
+
+    fg_samples = []
+    bg_samples = []
+    for r_i in range(1, rows + 1):
+        fy = min(h - 1.0, max(0.0, h * r_i / float(rows + 1)))
+        by = min(bg_h - 1.0, max(0.0, bg_h * r_i / float(rows + 1)))
+        for c_i in range(1, cols + 1):
+            fx = min(w - 1.0, max(0.0, w * c_i / float(cols + 1)))
+            bx = min(bg_w - 1.0, max(0.0, bg_w * c_i / float(cols + 1)))
+            try:
+                bg_r = max(0.0, float(bg_src.sample("red", bx, by, dx_bg, dy_bg)))
+                bg_g = max(0.0, float(bg_src.sample("green", bx, by, dx_bg, dy_bg)))
+                bg_b = max(0.0, float(bg_src.sample("blue", bx, by, dx_bg, dy_bg)))
+                bg_samples.append((bg_r, bg_g, bg_b))
+            except Exception:
+                pass
+            try:
+                fg_a = float(fg_src.sample("alpha", fx, fy, dx_fg, dy_fg))
+                if fg_a > 0.5:
+                    fg_r = max(0.0, float(fg_src.sample("red", fx, fy, dx_fg, dy_fg)) / fg_a)
+                    fg_g = max(0.0, float(fg_src.sample("green", fx, fy, dx_fg, dy_fg)) / fg_a)
+                    fg_b = max(0.0, float(fg_src.sample("blue", fx, fy, dx_fg, dy_fg)) / fg_a)
+                    fg_samples.append((fg_r, fg_g, fg_b))
+            except Exception:
+                pass
+
+    if len(fg_samples) < 3 or len(bg_samples) < 3:
+        if show_dialog:
+            nuke.message(
+                "⚠️ 当前帧有效前景像素（Alpha > 0.5）或 UE 背景采样不足。\n\n"
+                "请切到人物清晰可见的帧，或先确认素材与 Alpha 序列已就绪后再试。"
+            )
+        return False
+
+    def _channel_stats(samples):
+        n = len(samples)
+        shadows = []
+        mids = []
+        lo = int(0.20 * n)
+        hi = max(lo + 1, int(0.80 * n))
+        for ch_idx in range(3):
+            vals = sorted(s[ch_idx] for s in samples)
+            shadows.append(vals[int(0.12 * (n - 1))])
+            trimmed = vals[lo:hi]
+            mids.append(sum(trimmed) / float(len(trimmed)))
+        return shadows, mids
+
+    fg_shadow, fg_mid = _channel_stats(fg_samples)
+    bg_shadow, bg_mid = _channel_stats(bg_samples)
+
+    lift_rgb = [
+        round(max(-0.03, min(0.05, bg_shadow[i] - fg_shadow[i])), 4)
+        for i in range(3)
+    ]
+
+    fg_luma = max(0.005, 0.2126 * fg_mid[0] + 0.7152 * fg_mid[1] + 0.0722 * fg_mid[2])
+    bg_luma = max(0.005, 0.2126 * bg_mid[0] + 0.7152 * bg_mid[1] + 0.0722 * bg_mid[2])
+    luma_ratio = max(0.60, min(1.45, (bg_luma / fg_luma) ** 0.45))
+
+    gain_rgb = []
+    for i in range(3):
+        fg_norm = max(0.15, fg_mid[i] / fg_luma)
+        bg_norm = max(0.15, bg_mid[i] / bg_luma)
+        tint_ratio = max(0.72, min(1.35, bg_norm / fg_norm))
+        gain_rgb.append(round(max(0.50, min(1.65, luma_ratio * tint_ratio)), 4))
+
+    g['blackpoint'].setValue([0.0, 0.0, 0.0, 0.0])
+    g['whitepoint'].setValue([1.0, 1.0, 1.0, 1.0])
+    g['black'].setValue([lift_rgb[0], lift_rgb[1], lift_rgb[2], 0.0])
+    g['white'].setValue([gain_rgb[0], gain_rgb[1], gain_rgb[2], 1.0])
+    g['multiply'].setValue([1.0, 1.0, 1.0, 1.0])
+    g['add'].setValue([0.0, 0.0, 0.0, 0.0])
+    g['gamma'].setValue([1.0, 1.0, 1.0, 1.0])
+    g['mix'].setValue(0.45)
+
+    if show_dialog:
+        nuke.message(
+            f"【⚡ 已按第 {int(nuke.frame())} 帧自动匹配 UE 背景色调】\n\n"
+            f"• 暗部对齐 (lift): {lift_rgb}\n"
+            f"• 亮度/色温 (gain): {gain_rgb}\n"
+            f"• 当前混合强度 (mix): 0.45（可直接在节点上拖动 mix 0~1 控制融入程度）"
+        )
+    return True
 
 
 # =========================================================================
