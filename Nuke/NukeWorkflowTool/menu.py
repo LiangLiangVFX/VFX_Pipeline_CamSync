@@ -241,7 +241,7 @@ def _populate_ll_menu(menu_obj):
     )
     # 功能 2: [AI] BiRefNet 全自动高清万物抠像 (RotoPaint 图标)
     menu_obj.addCommand(
-        "[AI] BiRefNet 全自动高清万物抠像 (2K发丝与道具)",
+        "[AI] BiRefNet 全自动高清万物抠像 (HR精抠与原比例)",
         "LiangLiangNukeWorkflow.show_ai_birefnet_menu()",
         icon=biref_icon
     )
@@ -256,6 +256,13 @@ def _populate_ll_menu(menu_obj):
         "[AI] SAM2Matting 万物发丝级跟踪抠像 (ECCV 2026)",
         "LiangLiangNukeWorkflow.show_ai_sam2matting_menu()",
         icon=sam2mat_icon
+    )
+    # 功能 5: [AI] CorridorKey 2.0 蓝/绿幕原生神经解混抠像 (Keyer/Primatte 图标)
+    ck_icon = _get_builtin_icon(["Keylight.png", "Primatte.png", "IBKGizmo.png", "Keyer.png"], "Keyer.png")
+    menu_obj.addCommand(
+        "[AI] CorridorKey 2.0 蓝绿幕神经解混抠像 (Linear FG+Alpha)",
+        "LiangLiangNukeWorkflow.show_ai_corridorkey_menu()",
+        icon=ck_icon
     )
     # 功能 5: UE渲染分层自动预合成与 ID 拆层 (Shuffle 图标)
     menu_obj.addCommand(
@@ -278,7 +285,7 @@ def _populate_ll_menu(menu_obj):
         icon=folder_icon
     )
     menu_obj.addCommand(
-        "重新载入管线脚本",
+        "热重载插件",
         "reload_liangliang_pipeline()",
         icon="Refresh.png"
     )

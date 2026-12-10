@@ -4,7 +4,7 @@ LiangLiang Nuke Pipeline Workflow (工业级极简正交布局版·横向四模�
 -------------------------------------------------------------------------
 模块从左至右顺序：
 1. 实拍预处理与输出UE底板 (X: -60 ~ 580)
-2. 【AI 抠像与修补模块】MatAnyone 2 / SAM2Matting / BiRefNet 发丝级 (X: 680 ~ 1240)
+2. 【AI 抠像与修补模块】CorridorKey 2.0 / MatAnyone 2 / SAM2Matting / BiRefNet (X: 680 ~ 1240)
 3. UE 预合成主干区 [单层/多层自适应] (X: 1340 ~ 1960)
 4. 分层 AOV 与 Cryptomatte (供合成提取) (X: 2060 ~ 2980)
 -------------------------------------------------------------------------
@@ -15,6 +15,8 @@ Contact: liangliangvfx@gmail.com
 import os
 import re
 import time
+import json
+import shutil
 import importlib
 import threading
 import subprocess
@@ -770,6 +772,7 @@ class LiangLiangNukePipeline(object):
             "Read_Plate",
             "Read_MatAnyone2_Alpha",
             "Read_MatAnyone2_RGBA",
+            "Read_AI_FG",
             "Read_AI_RVM_Plate",
             "Read_Exported_PNG",
         }
@@ -2157,8 +2160,9 @@ class LiangLiangNukePipeline(object):
                 if n:
                     nuke.delete(n)
             # 仅清理模块3和模块4区域节点，绝不误伤左侧 AI 模块与实拍模块
-            ai_protected = {"Read_MatAnyone2_Alpha", "Shuffle_AI_Alpha", "Grade_AI_Hair",
-                            "FilterErode_AI_Edge", "Blur_AI_Edge", "Despill_AI", "Copy_MatAnyone2_Alpha",
+            ai_protected = {"Read_MatAnyone2_Alpha", "Read_AI_FG", "Shuffle_AI_Alpha", "Grade_AI_Hair",
+                            "FilterErode_AI_Edge", "Blur_AI_Edge", "Dot_AI_MainB", "Switch_AI_FG",
+                            "Despill_AI", "Copy_MatAnyone2_Alpha", "EdgeExtend_AI",
                             "Premult_MatAnyone2", "Read_AI_RVM_Plate", "Read_Plate", "Despill_Plate",
                             "Write_Final_PNG"}
             for n in nuke.allNodes():
@@ -2459,6 +2463,114 @@ class LiangLiangNukePipeline(object):
                 f"HorizonWriteNode 后已自动挂载 Viewer1。"
             )
 
+    def _create_edge_extend_group(self, node_name="EdgeExtend_AI", input_node=None, xpos=0, ypos=0):
+        """
+        构建零依赖原生 Nuke EdgeExtend Group（置於 Copy Alpha 与 Premult 之间）：
+        - 安全内核内缩 -> Premult -> Blur -> Unpremult 将纯前景色彩向半透明毛发外推
+        - 默认 edge_extend_mix = 0.0 (全直通不改变原色彩)，推高时消除深蓝/黑边溢色残留
+        - 不调用 setDefaultValue，确保 .nk 工程保存/重开参数完整保留
+        """
+        old_n = nuke.toNode(node_name)
+        if old_n:
+            nuke.delete(old_n)
+
+        for n in nuke.selectedNodes():
+            n.setSelected(False)
+
+        grp = nuke.createNode("Group", inpanel=False)
+        grp.setName(node_name)
+        grp['tile_color'].setValue(0x3a6e7aff)
+        grp['label'].setValue("纯色外扩修边 EdgeExtend\n默认 mix=0 直通 | 调大消除黑边")
+        grp.setXYpos(xpos, ypos)
+
+        grp.begin()
+        in_n = nuke.nodes.Input(name="Input1")
+
+        core_thresh = nuke.nodes.Grade(name="Grade_CoreThresh")
+        core_thresh.setInput(0, in_n)
+        core_thresh['channels'].setValue("alpha")
+        core_thresh['blackpoint'].setValue(0.88)
+        core_thresh['whitepoint'].setValue(0.98)
+        if 'black_clamp' in core_thresh.knobs():
+            core_thresh['black_clamp'].setValue(True)
+        if 'white_clamp' in core_thresh.knobs():
+            core_thresh['white_clamp'].setValue(True)
+
+        erode_n = nuke.nodes.FilterErode(name="Erode_Core")
+        erode_n.setInput(0, core_thresh)
+        erode_n['channels'].setValue("alpha")
+        if 'filter' in erode_n.knobs():
+            erode_n['filter'].setValue("gaussian")
+        erode_n['size'].setExpression("parent.erode_in")
+
+        premult_core = nuke.nodes.Premult(name="Premult_Core")
+        premult_core.setInput(0, erode_n)
+        if 'channels' in premult_core.knobs():
+            premult_core['channels'].setValue("rgb")
+
+        blur_ext = nuke.nodes.Blur(name="Blur_Extend")
+        blur_ext.setInput(0, premult_core)
+        blur_ext['channels'].setValue("rgba")
+        blur_ext['size'].setExpression("parent.extend_size")
+
+        unpremult_ext = nuke.nodes.Unpremult(name="Unpremult_Extend")
+        unpremult_ext.setInput(0, blur_ext)
+        if 'channels' in unpremult_ext.knobs():
+            unpremult_ext['channels'].setValue("rgb")
+
+        merge_sharp = nuke.nodes.Merge2(name="Merge_KeepCore")
+        merge_sharp['operation'].setValue("over")
+        merge_sharp.setInput(0, unpremult_ext)
+        merge_sharp.setInput(1, premult_core)
+
+        weight_grade = nuke.nodes.Grade(name="Grade_ExtendWeight")
+        weight_grade.setInput(0, blur_ext)
+        weight_grade['channels'].setValue("alpha")
+        weight_grade['multiply'].setValue(10.0)
+        if 'white_clamp' in weight_grade.knobs():
+            weight_grade['white_clamp'].setValue(True)
+
+        keymix_n = nuke.nodes.Keymix(name="Keymix_Fallback")
+        keymix_n.setInput(0, in_n)
+        keymix_n.setInput(1, merge_sharp)
+        keymix_n.setInput(2, weight_grade)
+        keymix_n['channels'].setValue("rgb")
+        if 'maskChannel' in keymix_n.knobs():
+            keymix_n['maskChannel'].setValue("rgba.alpha")
+
+        dissolve_n = nuke.nodes.Dissolve(name="Dissolve_EdgeExtend")
+        dissolve_n.setInput(0, in_n)
+        dissolve_n.setInput(1, keymix_n)
+        if 'channels' in dissolve_n.knobs():
+            dissolve_n['channels'].setValue("rgb")
+        dissolve_n['which'].setExpression("parent.edge_extend_mix")
+
+        out_n = nuke.nodes.Output(name="Output1")
+        out_n.setInput(0, dissolve_n)
+        grp.end()
+
+        grp.addKnob(nuke.Tab_Knob("ll_edge_tab", "LiangLiang EdgeExtend"))
+
+        k_mix = nuke.Double_Knob("edge_extend_mix", "边缘颜色延展强度 (Mix)")
+        k_mix.setRange(0.0, 1.0)
+        k_mix.setValue(0.0)
+        k_mix.setTooltip("默认 0.0 (直通不改变原图)。当半透明毛发或暗边仍有底色残留时调大至 0.4~1.0。")
+        grp.addKnob(k_mix)
+
+        k_ext = nuke.Double_Knob("extend_size", "纯净前景外推半径 (px)")
+        k_ext.setRange(0.0, 15.0)
+        k_ext.setValue(3.0)
+        grp.addKnob(k_ext)
+
+        k_erode = nuke.Double_Knob("erode_in", "内核内缩隔离半径 (px)")
+        k_erode.setRange(0.0, 8.0)
+        k_erode.setValue(1.5)
+        grp.addKnob(k_erode)
+
+        if input_node:
+            grp.setInput(0, input_node)
+        return grp
+
 
 # =========================================================================
 # AI 多引擎调度核心 (模块 2 位于左二 X: 680 ~ 1240，正交无重叠)
@@ -2530,6 +2642,7 @@ class AIMattingDispatcher(object):
         priority_paths = [torch_lib, py_dir, scripts_dir]
         clean_env["PATH"] = os.pathsep.join(priority_paths + filtered_paths)
         clean_env["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+        clean_env["OPENCV_IO_ENABLE_OPENEXR"] = "1"
         clean_env["PYTHONNOUSERSITE"] = "1"
         clean_env["PYTHONIOENCODING"] = "utf-8"
         clean_env["PYTHONUTF8"] = "1"
@@ -2558,7 +2671,8 @@ class AIMattingDispatcher(object):
     # =========================================================================
     # 模块 2 (左二 X: 680 ~ 1240)：【AI 抠像与修补模块】发丝级
     # =========================================================================
-    def _import_matanyone2_nodes(self, roto_dir, prefix_str, engine_title="MatAnyone 2 (CVPR 2026)"):
+    def _import_matanyone2_nodes(self, roto_dir, prefix_str, engine_title="MatAnyone 2 (CVPR 2026)",
+                                 preview_guide_frame=None, guided_mask_file=""):
         """
         在「实拍预处理」右侧 (X: 680 ~ 1240) 构建纯净无 Roto 硬边的 AI 发丝级抠像模块：
         - 去掉 Roto 节点，保留 Read -> Shuffle -> Grade -> FilterErode -> Blur 柔边微调链
@@ -2573,6 +2687,8 @@ class AIMattingDispatcher(object):
             nuke.message(f"在目录中未找到 {engine_title} Alpha 序列：\n{roto_dir}")
             return False
 
+        fg_pat, fg_first, fg_last = self._detect_sequence_pattern(roto_dir, prefix_filter=f"{prefix_str}_fg_", ext=".exr")
+
         for n in nuke.allNodes():
             n.setSelected(False)
 
@@ -2580,6 +2696,7 @@ class AIMattingDispatcher(object):
         ai_node_names = (
             "Backdrop_MatAnyone2",
             "Read_MatAnyone2_Alpha",
+            "Read_AI_FG",
             "Shuffle_AI_Alpha",
             "Roto_AI_Fix",
             "Roto_AI_Keep",
@@ -2589,8 +2706,10 @@ class AIMattingDispatcher(object):
             "Grade_AI_Hair",
             "FilterErode_AI_Edge",
             "Blur_AI_Edge",
+            "Switch_AI_FG",
             "Despill_AI",
             "Copy_MatAnyone2_Alpha",
+            "EdgeExtend_AI",
             "Premult_MatAnyone2",
             "Dot_AI_MainB",
             "Read_MatAnyone2_RGBA",
@@ -2622,6 +2741,11 @@ class AIMattingDispatcher(object):
         if 'raw' in ra.knobs():
             ra['raw'].setValue(True)
         ra['label'].setValue(f"{engine_title} 发丝Alpha")
+        if 'reload' in ra.knobs():
+            try:
+                ra['reload'].execute()
+            except Exception:
+                pass
         ra.setXYpos(branch_x, 0)
 
         # (2) Shuffle：将单通道灰度图 (Red) 转为标准 Alpha 通道
@@ -2664,7 +2788,7 @@ class AIMattingDispatcher(object):
         blur_edge.setXYpos(branch_x, 320)
 
         # =====================================================================
-        # 4. 构建 B 端主干汇合点：Dot_AI_MainB -> Despill_AI -> Copy_MatAnyone2_Alpha -> Premult_MatAnyone2
+        # 4. 构建 B 端主干汇合点：Dot_AI_MainB -> Switch_AI_FG -> Despill_AI -> Copy -> EdgeExtend_AI -> Premult
         # =====================================================================
         pipe_helper = LiangLiangNukePipeline()
 
@@ -2674,34 +2798,60 @@ class AIMattingDispatcher(object):
             dot_b.setInput(0, b_stream_node)
         dot_b.setXYpos(base_x + 34, 224)  # 与左侧 Copy_Alpha (Y=220) 水平正交对齐
 
+        read_fg = None
+        if fg_pat:
+            read_fg = nuke.createNode("Read", inpanel=False)
+            read_fg.setName("Read_AI_FG")
+            read_fg['file'].setValue(fg_pat)
+            read_fg['first'].setValue(fg_first); read_fg['last'].setValue(fg_last)
+            read_fg['origfirst'].setValue(fg_first); read_fg['origlast'].setValue(fg_last)
+            read_fg['label'].setValue(f"{engine_title} 解混前景\n(Linear EXR)")
+            read_fg.setXYpos(875, 115)
+
+        switch_fg = nuke.createNode("Switch", inpanel=False)
+        switch_fg.setName("Switch_AI_FG")
+        switch_fg.setInput(0, dot_b)
+        if read_fg:
+            switch_fg.setInput(1, read_fg)
+            switch_fg['which'].setValue(1)
+        else:
+            switch_fg['which'].setValue(0)
+        switch_fg['label'].setValue("前景RGB源\n0=原实拍 / 1=AI解混FG")
+        switch_fg.setXYpos(base_x, 250)
+
         despill_ai = pipe_helper._create_despill_group(
-            "Despill_AI", input_node=dot_b, xpos=base_x, ypos=285, default_screen="blue"
+            "Despill_AI", input_node=switch_fg, xpos=base_x, ypos=305, default_screen="blue"
         )
 
         cp = nuke.createNode("Copy", inpanel=False)
         cp.setName("Copy_MatAnyone2_Alpha")
-        cp.setInput(0, despill_ai)  # B 端：先去溢色（保留上方色彩模式判断），再拷入 AI Alpha
+        cp.setInput(0, despill_ai)  # B 端：先切换前景RGB并去溢色，再拷入 AI Alpha
         cp.setInput(1, blur_edge)   # A 端：连入精修后的 AI Alpha
         cp['from0'].setValue("rgba.alpha")
         cp['to0'].setValue("rgba.alpha")
         cp['label'].setValue(f"拷入 {engine_title} Alpha")
         cp.setXYpos(base_x, 365)
 
+        edge_ext = pipe_helper._create_edge_extend_group(
+            "EdgeExtend_AI", input_node=cp, xpos=base_x, ypos=420
+        )
+
         pm = nuke.createNode("Premult", inpanel=False)
         pm.setName("Premult_MatAnyone2")
-        pm.setInput(0, cp)
+        pm.setInput(0, edge_ext)
         pm['label'].setValue("AI 发丝抠像最终预乘输出")
-        pm.setXYpos(base_x, 440)
+        pm.setXYpos(base_x, 475)
 
         # =====================================================================
         # 5. 创建 Backdrop_MatAnyone2 背板（排在模块 1 右侧、模块 3 左侧）
         # =====================================================================
         bd = nuke.createNode("BackdropNode", inpanel=False)
         bd.setName("Backdrop_MatAnyone2")
+        fg_tip = " | 已挂载 [Read_AI_FG 解混前景]" if read_fg else ""
         bd['label'].setValue(
-            f"<center><b><font size='4' color='#58a6ff'>【AI 抠像与修补模块】{engine_title} 发丝级</font></b></center>\n"
-            "• <b>B 端主干</b>：承接左侧 [Copy_Alpha] -> [Despill_AI] (默认蓝幕去溢色，支持切绿幕/直通)\n"
-            "• <b>A 端精修</b>：Grade (提亮发丝) -> FilterErode (正数缩边/负数扩边) -> Blur (柔化)，不调即原样直通"
+            f"<center><b><font size='4' color='#58a6ff'>【AI 抠像与修补模块】{engine_title}</font></b></center>\n"
+            f"• <b>B 端主干</b>：[Switch_AI_FG] -> [Despill_AI] (蓝/绿去溢色) -> [EdgeExtend_AI] (默认mix=0){fg_tip}\n"
+            "• <b>A 端精修</b>：Grade (提亮发丝) -> FilterErode (正数内缩/负数外扩) -> Blur (柔化)，不调即原样直通"
         )
         bd['note_font_size'].setValue(13)
         bd['tile_color'].setValue(0x1b3b4dff)
@@ -2717,7 +2867,7 @@ class AIMattingDispatcher(object):
         write_final = nuke.toNode("Write_Final_PNG")
         if write_final:
             write_final.setInput(0, pm)
-            write_final.setXYpos(base_x, 515)
+            write_final.setXYpos(base_x, 535)
 
         # 如果右侧已经构建了「UE 预合成主干区」(单层或多层)，优先接入 Grade_FG_Match（保留匹配调色与 LightWrap），否则直接接 Merge_Comp_Over
         grade_fg = nuke.toNode("Grade_FG_Match")
@@ -2751,6 +2901,23 @@ class AIMattingDispatcher(object):
 
         for n in nuke.allNodes():
             n.setSelected(False)
+
+        if preview_guide_frame is not None:
+            try:
+                nuke.frame(int(preview_guide_frame))
+            except Exception:
+                pass
+            guide_path_tip = guided_mask_file or roto_dir
+            nuke.message(
+                f"【✅ {engine_title} 引导帧 Mask (2秒极速预览) 已就绪！】\n\n"
+                f"• 当前引导帧号：第 {int(preview_guide_frame)} 帧（时间线已自动跳转到该帧，请在 Viewer1 核对主体）\n"
+                f"• 引导 Mask 路径：\n  {guide_path_tip}\n\n"
+                f"• 下一步操作：\n"
+                f"  1) 若该引导帧主体准确：再点本工具，填同一引导帧号并取消勾选「仅预览该引导帧Mask」，保持「双向全片传播」即可跑完完整全片；\n"
+                f"  2) 若该帧多扣/漏人：在 Holdout_Roto_KEEP / Garbage_Roto_REMOVE 画圈并选 2~5 组合模式再 2 秒预览；\n"
+                f"  3) 也可把上方引导 Mask 图丢进 PS 修好后，选「6_加载外部或PS修好的首帧Mask图」精确跟随。"
+            )
+            return True
 
         if grade_fg or lw_fg or merge_comp:
             comp_status = "已自动连入右侧 [Grade_FG_Match -> LightWrap_FG -> Merge_Comp_Over] 前景端，且 [HorizonWriteNode] 已挂载 [Viewer1]"
@@ -2821,6 +2988,461 @@ class AIMattingDispatcher(object):
         th.daemon = True
         th.start()
 
+    def _open_folder_safe(self, folder_path):
+        """优先调用系统轻量 Shell 激活目录，避免反复拉起独立 explorer.exe 驻留导致电脑卡顿"""
+        if not folder_path or not os.path.exists(folder_path):
+            return
+        try:
+            norm_path = os.path.normpath(folder_path)
+            if os.name == "nt":
+                os.startfile(norm_path)
+            else:
+                subprocess.Popen(["open" if os.path.exists("/System/Library") else "xdg-open", norm_path])
+        except Exception:
+            pass
+
+    # =========================================================================
+    # 公共预处理：电影灰片 LogC 零导出直解 / MOV 与非 Alexa Log 统一单缓存代理
+    # =========================================================================
+    def _is_alexa_logc_curve(self, cs_in_val: str) -> bool:
+        val = str(cs_in_val or "").strip().lower()
+        return (not val) or ("alexav3logc" in val) or (val in ("logc", "arri_logc", "alexa_logc"))
+
+    def _prepare_ai_input_spec(self, workarea_dir, read_plate, shot, first_f=None, last_f=None, prefer_linear_exr=False, force_refresh=False, ignore_logc=False, force_nuke_bake=False):
+        """
+        为 AI 后端解析输入目录及色彩模式，返回: (input_dir, f_start, f_end, is_linear_exr, input_colorspace)
+        1) 图像序列 (EXR/DPX/TIF/PNG/JPG) 且非 Nuke 强制烘焙：
+           - 开启 LogC 时，对 ARRI AlexaV3LogC 序列 0 转码直读，直接交由 AI 后端在内存中精确解码为 Linear/sRGB（0 等待/0 磁盘冗余）
+           - 非灰片 / 跳过 LogC 时直接 0 转码直读原图
+        2) MOV/MP4/MXF 视频或 SLog3/ACES 等自定义曲线：
+           仅首轮由 Nuke 烘焙至统一的 _ai_proxy_linear/*.exr 并写 _proxy_meta.json，全 4 引擎共用同一份缓存绝不重复导出
+        """
+        if not read_plate or not read_plate['file'].value():
+            return "", None, None, False, "auto"
+
+        f_start = int(first_f) if first_f is not None else int(
+            read_plate['first'].value() if 'first' in read_plate.knobs() else nuke.root()['first_frame'].value()
+        )
+        f_end = int(last_f) if last_f is not None else int(
+            read_plate['last'].value() if 'last' in read_plate.knobs() else nuke.root()['last_frame'].value()
+        )
+        if f_end < f_start:
+            f_end = f_start
+
+        src_file = read_plate['file'].value().replace('\\', '/')
+        src_dir = os.path.dirname(src_file)
+        src_base = os.path.basename(src_file)
+        src_ext = os.path.splitext(src_file)[1].lower()
+
+        cm_switch = nuke.toNode("ColorMode_Switch")
+        is_logc_mode = (not ignore_logc) and bool(cm_switch and 'which' in cm_switch.knobs() and int(round(cm_switch['which'].value())) == 1)
+        src_cs = "" if ignore_logc else (str(read_plate['colorspace'].value()).lower() if 'colorspace' in read_plate.knobs() else "")
+        col_conv = nuke.toNode("Colorspace_LogC_to_Linear")
+        cs_in = str(col_conv['colorspace_in'].value()) if (col_conv and 'colorspace_in' in col_conv.knobs()) else ""
+        cs_out = str(col_conv['colorspace_out'].value()) if (col_conv and 'colorspace_out' in col_conv.knobs()) else ""
+
+        direct_img_exts = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp", ".exr", ".sxr", ".dpx", ".cin")
+        can_python_logc = is_logc_mode and self._is_alexa_logc_curve(cs_in) and ("aces" not in src_cs)
+        is_direct_passthrough = (
+            (not force_nuke_bake)
+            and (src_ext in direct_img_exts)
+            and ((not is_logc_mode and "log" not in src_cs and "aces" not in src_cs) or can_python_logc)
+        )
+
+        if is_direct_passthrough and os.path.exists(src_dir):
+            m_stem = re.match(r'^(.*?)(?:%0\d+d|#+|\d+)' + re.escape(src_ext) + r'$', src_base, re.IGNORECASE)
+            src_stem = m_stem.group(1) if m_stem else ""
+            dir_imgs = [f for f in os.listdir(src_dir) if os.path.isfile(os.path.join(src_dir, f)) and os.path.splitext(f)[1].lower() in direct_img_exts]
+            if src_stem:
+                stem_re = re.compile(r'^' + re.escape(src_stem) + r'\d+' + re.escape(src_ext) + r'$', re.IGNORECASE)
+                matched = [f for f in dir_imgs if stem_re.match(f)] or [
+                    f for f in dir_imgs if f.lower().startswith(src_stem.lower()) and f.lower().endswith(src_ext)
+                ]
+            else:
+                matched = [f for f in dir_imgs if f.lower().endswith(src_ext)]
+            if matched:
+                eff_cs = "logc" if is_logc_mode else "auto"
+                eff_linear = bool((src_ext in (".exr", ".sxr")) or eff_cs == "logc")
+                return src_dir, f_start, f_end, eff_linear, eff_cs
+
+        # 需要 Nuke 烘焙的唯一场景：MOV/MP4/MXF 视频 或 非 Alexa Log / 手动强制烘焙，统一输出至 _ai_proxy_linear 共享缓存
+        sample_path = re.sub(r'%0(\d+)d', lambda m: f"{f_start:0{int(m.group(1))}d}", src_file)
+        sample_path = re.sub(r'#+', lambda m: f"{f_start:0{len(m.group(0))}d}", sample_path)
+        sample_mtime, sample_size = 0.0, 0
+        probe_p = sample_path if os.path.exists(sample_path) else (src_file if os.path.exists(src_file) else "")
+        if probe_p:
+            try:
+                st = os.stat(probe_p)
+                sample_mtime = round(float(st.st_mtime), 3)
+                sample_size = int(st.st_size)
+            except Exception:
+                pass
+
+        def _check_proxy_cache(c_dir, c_ext, exp_linear):
+            meta_p = os.path.join(c_dir, "_proxy_meta.json")
+            if not os.path.exists(meta_p):
+                return False
+            try:
+                with open(meta_p, "r", encoding="utf-8") as mf:
+                    saved = json.load(mf)
+            except Exception:
+                return False
+            expected = {
+                "src_file": src_file,
+                "sample_mtime": sample_mtime,
+                "sample_size": sample_size,
+                "f_start": f_start,
+                "f_end": f_end,
+                "color_mode": 1 if is_logc_mode else 0,
+                "cs_in": cs_in,
+                "cs_out": cs_out,
+                "use_linear": bool(exp_linear),
+                "out_ext": c_ext,
+            }
+            if saved != expected:
+                return False
+            for fn in range(f_start, f_end + 1):
+                fp = os.path.join(c_dir, f"{shot}_plate_{fn:04d}{c_ext}")
+                if not os.path.exists(fp) or os.path.getsize(fp) <= 0:
+                    return False
+            return True
+
+        src_node = (cm_switch or read_plate) if not ignore_logc else read_plate
+        use_linear = bool(is_logc_mode or prefer_linear_exr or (src_ext in (".exr", ".sxr", ".dpx", ".cin", ".mov", ".mxf")) or ("log" in src_cs) or ("linear" in src_cs))
+        sub_name = "_ai_proxy_linear" if use_linear else "_ai_proxy_srgb"
+        out_ext = ".exr" if use_linear else ".tif"
+        proxy_dir = os.path.join(workarea_dir, "roto", sub_name, f"shot_{shot}").replace('\\', '/')
+
+        if (not force_refresh) and _check_proxy_cache(proxy_dir, out_ext, use_linear):
+            print(f"[AI 代理复用] 直接复用已缓存共享序列 ({f_start}-{f_end}): {proxy_dir}")
+            return proxy_dir, f_start, f_end, use_linear, "auto"
+
+        os.makedirs(proxy_dir, exist_ok=True)
+        for old_f in os.listdir(proxy_dir):
+            if old_f.lower().endswith((".png", ".tif", ".tiff", ".exr")) or old_f == "_proxy_meta.json":
+                try:
+                    os.remove(os.path.join(proxy_dir, old_f))
+                except Exception:
+                    pass
+
+        for n in nuke.selectedNodes():
+            n.setSelected(False)
+
+        w_proxy = nuke.createNode("Write", inpanel=False)
+        try:
+            w_proxy.setInput(0, src_node)
+            w_proxy['channels'].setValue("rgb")
+            if use_linear:
+                w_proxy['file_type'].setValue("exr")
+                if 'datatype' in w_proxy.knobs():
+                    w_proxy['datatype'].setValue("16 bit half")
+                if 'compression' in w_proxy.knobs():
+                    w_proxy['compression'].setValue("none")
+            else:
+                w_proxy['file_type'].setValue("tiff")
+                if 'datatype' in w_proxy.knobs():
+                    w_proxy['datatype'].setValue("8 bit")
+                if 'compression' in w_proxy.knobs():
+                    w_proxy['compression'].setValue("none")
+            out_pat = os.path.join(proxy_dir, f"{shot}_plate_%04d{out_ext}").replace('\\', '/')
+            w_proxy['file'].setValue(out_pat)
+            nuke.execute(w_proxy, f_start, f_end)
+        finally:
+            try:
+                nuke.delete(w_proxy)
+            except Exception:
+                pass
+            for n in nuke.selectedNodes():
+                n.setSelected(False)
+
+        meta_obj = {
+            "src_file": src_file,
+            "sample_mtime": sample_mtime,
+            "sample_size": sample_size,
+            "f_start": f_start,
+            "f_end": f_end,
+            "color_mode": 1 if is_logc_mode else 0,
+            "cs_in": cs_in,
+            "cs_out": cs_out,
+            "use_linear": bool(use_linear),
+            "out_ext": out_ext,
+        }
+        with open(os.path.join(proxy_dir, "_proxy_meta.json"), "w", encoding="utf-8") as mf:
+            json.dump(meta_obj, mf, ensure_ascii=False, indent=2)
+
+        return proxy_dir, f_start, f_end, use_linear, "auto"
+
+    def _prepare_ai_input_sequence(self, workarea_dir, read_plate, shot, first_f=None, last_f=None, prefer_linear_exr=False, force_refresh=False, ignore_logc=False):
+        in_dir, fs, fe, is_lin, _ = self._prepare_ai_input_spec(
+            workarea_dir, read_plate, shot, first_f=first_f, last_f=last_f,
+            prefer_linear_exr=prefer_linear_exr, force_refresh=force_refresh, ignore_logc=ignore_logc
+        )
+        return in_dir, fs, fe, is_lin
+
+    def _parse_extra_frame_list(self, text_val, first_f, last_f, guide_frame):
+        if not text_val:
+            return []
+        tokens = re.split(r'[,\s;，；]+', str(text_val).strip())
+        frames = []
+        seen = {int(guide_frame)}
+        for tok in tokens:
+            if not tok:
+                continue
+            try:
+                f_num = int(tok)
+            except Exception:
+                continue
+            if f_num in seen:
+                continue
+            if first_f is not None and f_num < int(first_f):
+                continue
+            if last_f is not None and f_num > int(last_f):
+                continue
+            seen.add(f_num)
+            frames.append(f_num)
+        return sorted(frames)
+
+    def _roto_has_shapes(self, roto_node):
+        """检查 Roto/RotoPaint 节点是否至少包含一条形状或笔刷，避免空节点导致全黑或白板遮罩"""
+        if not roto_node or roto_node.Class() not in ("Roto", "RotoPaint"):
+            return True
+        try:
+            root_layer = roto_node['curves'].rootLayer
+
+            def _walk(layer_obj):
+                for item in layer_obj:
+                    if item.__class__.__name__ == "Layer":
+                        if _walk(item):
+                            return True
+                    else:
+                        return True
+                return False
+
+            return _walk(root_layer)
+        except Exception:
+            return True
+
+    def _resolve_roto_source_node(self, sel_nodes, mask_mode, choice):
+        if sel_nodes:
+            return sel_nodes[0]
+        if mask_mode == "subtract":
+            roto_node = nuke.toNode("Garbage_Roto_REMOVE") or nuke.toNode("Holdout_Roto_KEEP")
+        else:
+            roto_node = nuke.toNode("Holdout_Roto_KEEP")
+        if not roto_node:
+            nuke.message(
+                f"你选择了【{choice}】\n\n"
+                f"未找到 Holdout_Roto_KEEP 或 Garbage_Roto_REMOVE 节点，请先在画布中创建并选中一个 Roto 节点！"
+            )
+            return None
+        return roto_node
+
+    def _resolve_guide_masks(self, sel_nodes, read_plate, roto_dir, guide_frame, extra_frames, mask_mode, choice, prefix_tag):
+        """统一解析并导出首帧及额外关键帧引导 Mask；支持 Roto 节点与外部/PS 修好单张图"""
+        if mask_mode in ("auto", "none"):
+            return True, "", ""
+
+        if mask_mode == "exact_replace":
+            if sel_nodes:
+                first_mask, extra_json = self._export_roto_masks_json(
+                    sel_nodes[0], read_plate, roto_dir, guide_frame, extra_frames, prefix_tag=prefix_tag
+                )
+                if not first_mask:
+                    return False, "", ""
+                return True, first_mask, extra_json
+
+            chosen_mask = nuke.getFilename(
+                f"【选择第 {guide_frame} 帧外部/PS修好的首帧 Mask 或 Alpha 图 (PNG/TIF/EXR)】",
+                "*.png *.tif *.tiff *.exr *.jpg *.jpeg"
+            )
+            if not chosen_mask or not os.path.exists(chosen_mask):
+                return False, "", ""
+            return True, chosen_mask.replace('\\', '/'), ""
+
+        roto_node = self._resolve_roto_source_node(sel_nodes, mask_mode, choice)
+        if not roto_node:
+            return False, "", ""
+        first_mask, extra_json = self._export_roto_masks_json(
+            roto_node, read_plate, roto_dir, guide_frame, extra_frames, prefix_tag=prefix_tag
+        )
+        if not first_mask:
+            return False, "", ""
+        return True, first_mask, extra_json
+
+    def _add_anchor_guide_knobs(self, panel, default_first_f, default_last_f):
+        """添加默认首帧(片头无人可填人出现帧)输入、可选当前时间线帧快捷开关及双向全片传播开关"""
+        anchor_lbl = "引导帧号(默认第1帧_片头无人可填人出现帧)"
+        panel.addSingleLineInput(anchor_lbl, str(default_first_f))
+        cur_f = int(nuke.frame())
+        cur_chk_lbl = ""
+        if int(default_first_f) < cur_f <= int(default_last_f):
+            cur_chk_lbl = f"改用当前时间线第{cur_f}帧当引导(片头无人快捷选)"
+            panel.addBooleanCheckBox(cur_chk_lbl, False)
+        extra_lbl = "额外修复关键帧(逗号分隔如1025,1050 可选)"
+        guide_only_lbl = "仅预览该引导帧Mask(2秒速看_先不跑全片)"
+        bidir_lbl = "从引导帧双向全片传播(补齐前方帧_取消则仅重算之后)"
+        open_dir_lbl = "完成后打开输出目录"
+        panel.addSingleLineInput(extra_lbl, "")
+        panel.addBooleanCheckBox(guide_only_lbl, False)
+        panel.addBooleanCheckBox(bidir_lbl, True)
+        panel.addBooleanCheckBox(open_dir_lbl, False)
+        return {
+            "anchor_lbl": anchor_lbl,
+            "cur_chk_lbl": cur_chk_lbl,
+            "cur_f": cur_f,
+            "extra_lbl": extra_lbl,
+            "guide_only_lbl": guide_only_lbl,
+            "bidir_lbl": bidir_lbl,
+            "open_dir_lbl": open_dir_lbl,
+        }
+
+    def _parse_anchor_guide_knobs(self, panel, cfg, default_first_f):
+        """解析引导帧与传播参数；未勾选快捷开关且未修改输入框时严格保持 default_first_f 默认值"""
+        use_cur = bool(cfg["cur_chk_lbl"] and panel.value(cfg["cur_chk_lbl"]))
+        if use_cur:
+            guide_frame = int(cfg["cur_f"])
+        else:
+            raw_anchor = str(panel.value(cfg["anchor_lbl"])).strip()
+            try:
+                guide_frame = int(raw_anchor)
+            except Exception:
+                guide_frame = int(default_first_f)
+        return (
+            guide_frame,
+            str(panel.value(cfg["extra_lbl"])).strip(),
+            bool(panel.value(cfg["guide_only_lbl"])),
+            bool(panel.value(cfg["bidir_lbl"])),
+            bool(panel.value(cfg["open_dir_lbl"])),
+        )
+
+    def _validate_guide_frame_range(self, guide_frame, first_f, last_f):
+        """当引导帧超出素材实际帧范围时给予明确提醒，避免误把相对帧当 Nuke 绝对帧填入"""
+        if first_f is None or last_f is None:
+            return True
+        if int(first_f) <= int(guide_frame) <= int(last_f):
+            return True
+        suggest_f = int(first_f) + int(guide_frame) - 1 if (1 <= int(guide_frame) < int(first_f)) else int(first_f)
+        nuke.message(
+            f"引导帧号【{guide_frame}】不在当前素材帧范围 ({first_f} ~ {last_f}) 内！\n\n"
+            f"• 请填写 Nuke 时间轴上的真实帧号（例如想在第 {guide_frame} 张人出现时抠像，本镜头应填【{suggest_f}】）；\n"
+            f"• 或者先把 Viewer 时间线拖到人物出现那一帧，打开本面板直接勾选「改用当前时间线第...帧」。"
+        )
+        return False
+
+    def _export_roto_masks_json(self, roto_node, read_plate, roto_dir, guide_frame, extra_frames, prefix_tag):
+        """导出引导帧及额外关键帧 Alpha，自动剥离上游实拍自带的实心 Alpha 污染并兼容灰度 Read 节点"""
+        if roto_node and roto_node.Class() in ("Roto", "RotoPaint") and not self._roto_has_shapes(roto_node):
+            nuke.message(
+                f"你在【{roto_node.name()}】中没有绘制任何曲线或笔刷！\n\n"
+                f"请先双击打开【{roto_node.name()}】，在第 {guide_frame} 帧画好区域后再运行，或改用「1_全自动抠主体」。"
+            )
+            return None, None
+
+        os.makedirs(roto_dir, exist_ok=True)
+        for old_f in os.listdir(roto_dir):
+            if old_f.startswith(f"_nuke_{prefix_tag}_"):
+                try:
+                    os.remove(os.path.join(roto_dir, old_f))
+                except Exception:
+                    pass
+
+        for n in nuke.selectedNodes():
+            n.setSelected(False)
+
+        first_mask_path = os.path.join(roto_dir, f"_nuke_{prefix_tag}_frame_{guide_frame}.png").replace('\\', '/')
+        extra_map = {}
+
+        # 若 Roto 上游直接连着实拍(Read_Plate / ColorMode_Switch)，实拍自带的 alpha=1.0 会导致未开 replace 的 Roto 整张变全白
+        temp_strip_alpha = None
+        orig_roto_in0 = None
+        if roto_node.Class() in ("Roto", "RotoPaint"):
+            in0 = roto_node.input(0)
+            if in0 and in0.Class() not in ("Roto", "RotoPaint", "Merge2", "ChannelMerge"):
+                orig_roto_in0 = in0
+                temp_strip_alpha = nuke.nodes.Remove(operation="keep", channels="rgb")
+                temp_strip_alpha.setInput(0, orig_roto_in0)
+                roto_node.setInput(0, temp_strip_alpha)
+
+        src_node = roto_node
+        reformat = None
+        temp_expr = None
+        w_temp = nuke.nodes.Write(channels="rgb", file_type="png")
+        if 'raw' in w_temp.knobs():
+            w_temp['raw'].setValue(True)
+        try:
+            if read_plate and (roto_node.width() != read_plate.width() or roto_node.height() != read_plate.height()):
+                reformat = nuke.nodes.Reformat(
+                    type="to box",
+                    box_width=int(read_plate.width()),
+                    box_height=int(read_plate.height()),
+                    resize="distort",
+                    center=True,
+                )
+                reformat.setInput(0, roto_node)
+                src_node = reformat
+
+            chans = src_node.channels()
+            has_alpha = any(c == "rgba.alpha" or c.endswith(".alpha") for c in chans)
+            if has_alpha and roto_node.Class() == "Read":
+                try:
+                    rw, rh = max(2, src_node.width()), max(2, src_node.height())
+                    pts = [(1, 1), (rw - 2, 1), (1, rh - 2), (rw - 2, rh - 2), (rw // 2, rh // 2)]
+                    a_vals = [float(src_node.sample("alpha", px, py, 1, 1, int(guide_frame))) for px, py in pts]
+                    r_vals = [float(src_node.sample("red", px, py, 1, 1, int(guide_frame))) for px, py in pts]
+                    if (max(a_vals) - min(a_vals) < 1e-4) and (max(r_vals) - min(r_vals) > 1e-2):
+                        has_alpha = False
+                except Exception:
+                    pass
+
+            # 使用 Expression 将 Alpha (或无 Alpha 灰度图的最大亮度) 广播至 RGB，杜绝 Write(channels='alpha') 错写出实拍红通道
+            mask_expr = "a" if has_alpha else "max(r,g,b)"
+            temp_expr = nuke.nodes.Expression()
+            temp_expr.setInput(0, src_node)
+            for expr_knob in ("expr0", "expr1", "expr2", "expr3"):
+                temp_expr[expr_knob].setValue(mask_expr)
+
+            w_temp.setInput(0, temp_expr)
+            w_temp['file'].setValue(first_mask_path)
+            nuke.execute(w_temp, int(guide_frame), int(guide_frame))
+
+            for f_num in (extra_frames or []):
+                ex_path = os.path.join(roto_dir, f"_nuke_{prefix_tag}_extra_{f_num}.png").replace('\\', '/')
+                w_temp['file'].setValue(ex_path)
+                nuke.execute(w_temp, int(f_num), int(f_num))
+                extra_map[str(int(f_num))] = ex_path
+        finally:
+            if temp_strip_alpha is not None:
+                try:
+                    roto_node.setInput(0, orig_roto_in0)
+                except Exception:
+                    pass
+                try:
+                    nuke.delete(temp_strip_alpha)
+                except Exception:
+                    pass
+            for tmp_n in (w_temp, temp_expr, reformat):
+                if tmp_n is not None:
+                    try:
+                        nuke.delete(tmp_n)
+                    except Exception:
+                        pass
+            for n in nuke.selectedNodes():
+                n.setSelected(False)
+
+        extra_json_path = ""
+        if extra_map:
+            extra_json_path = os.path.join(roto_dir, f"_nuke_{prefix_tag}_extra_masks.json").replace('\\', '/')
+            with open(extra_json_path, "w", encoding="utf-8") as jf:
+                json.dump(extra_map, jf, ensure_ascii=False, indent=2)
+
+        return first_mask_path, extra_json_path
+
+    def _check_sam3_ckpt_available(self):
+        if not self.suite_root:
+            return False
+        sam3_ckpt = os.path.join(self.suite_root, "sam2matting/checkpoints/SAM2Matting-SAM3.pt").replace('\\', '/')
+        return os.path.exists(sam3_ckpt)
+
     # =========================================================================
     # 引擎 1A: RVM 全自动快速抠像
     # =========================================================================
@@ -2838,7 +3460,7 @@ class AIMattingDispatcher(object):
         input_folder = ""
         read_plate = nuke.toNode("Read_Plate")
         if read_plate and read_plate['file'].value():
-            input_folder = os.path.dirname(read_plate['file'].value()).replace('\\', '/')
+            input_folder, _, _, _ = self._prepare_ai_input_sequence(workarea_dir, read_plate, shot, prefer_linear_exr=False)
         if not input_folder or not os.path.exists(input_folder):
             chosen = nuke.getFilename(f"【选择 Shot {shot} 需抠像的实拍序列任一张】", "*.exr *.dpx *.png *.jpg")
             if not chosen:
@@ -2862,11 +3484,6 @@ class AIMattingDispatcher(object):
         work_cwd = os.path.normpath(os.path.dirname(py_exe))
 
         def _on_finished():
-            if os.name == "nt" and os.path.exists(out_dir):
-                try:
-                    subprocess.Popen(["explorer.exe", os.path.normpath(out_dir)])
-                except Exception:
-                    pass
             pattern, first_f, last_f = self._detect_sequence_pattern(out_dir, ext=".png")
             if not pattern:
                 nuke.message(f"RVM 运算完毕，但在目标目录未找到序列：\n{out_dir}")
@@ -2894,8 +3511,41 @@ class AIMattingDispatcher(object):
             on_success_cb=_on_finished
         )
 
+    def _is_logc_active(self):
+        cm_switch = nuke.toNode("ColorMode_Switch")
+        return bool(cm_switch and 'which' in cm_switch.knobs() and int(round(cm_switch['which'].value())) == 1)
+
+    def _add_color_bypass_knob(self, panel, is_logc):
+        if is_logc:
+            panel.addEnumerationPulldown(
+                "素材色彩处理",
+                "1_直读原素材(后台自动转正LogC_不导出图_推荐) "
+                "2_纯原图直入AI(不做任何色彩转换_不导出图) "
+                "3_强制经Nuke节点烘焙代理(仅SLog3或MOV视频选用)"
+            )
+            return "素材色彩处理"
+        return ""
+
+    def _parse_color_panel_choice(self, panel, color_knob):
+        val = str(panel.value(color_knob)).strip() if color_knob else ""
+        ignore_logc = val.startswith("2_")
+        force_nuke_bake = val.startswith("3_")
+        return ignore_logc, force_nuke_bake
+
+    def _build_seq_filter_flags(self, read_plate, input_folder, f_s, f_e, input_colorspace="auto"):
+        flags = []
+        rp_file = read_plate['file'].value().replace('\\', '/') if (read_plate and 'file' in read_plate.knobs()) else ""
+        rp_dir = os.path.dirname(rp_file) if rp_file else ""
+        if rp_file and rp_dir and os.path.normcase(os.path.normpath(input_folder)) == os.path.normcase(os.path.normpath(rp_dir)):
+            flags.extend(["--seq_pattern", os.path.basename(rp_file)])
+        if f_s is not None and f_e is not None and f_s > 0 and f_e >= f_s:
+            flags.extend(["--first_frame", str(int(f_s)), "--last_frame", str(int(f_e))])
+        if input_colorspace and input_colorspace != "auto":
+            flags.extend(["--input_colorspace", str(input_colorspace)])
+        return flags
+
     # =========================================================================
-    # 引擎 1B: BiRefNet-HR-Matting 全自动高清万物/发丝抠像
+    # 引擎 1B: BiRefNet 全自动高清万物/发丝抠像 (HR-matting + Dynamic-matting)
     # =========================================================================
     def execute_birefnet_auto(self):
         pipe = LiangLiangNukePipeline()
@@ -2911,39 +3561,57 @@ class AIMattingDispatcher(object):
         roto_dir = os.path.join(workarea_dir, "roto", "birefnet").replace('\\', '/')
         os.makedirs(roto_dir, exist_ok=True)
         prefix_str = f"biref_{shot}"
+        is_logc = self._is_logc_active()
 
         p = nuke.Panel(f"Shot {shot} - BiRefNet 全自动高清万物抠像")
-        p.setWidth(480)
+        p.setWidth(560)
         p.addEnumerationPulldown(
             "运行模式与精度",
-            "1_标准高清模式_1024x1024(速度快_显存占用低_推荐) "
-            "2_极致发丝模式_2048x2048(2K超清边缘_适合特写) "
-            "3_直接导回已生成的序列(自动挂好Write与Viewer1)"
+            "1_Dynamic原比例模式_2048px(宽屏人物最完整不压扁_推荐) "
+            "2_Dynamic原比例模式_1536px(速度快显存低) "
+            "3_HR方形精抠模式_2048px(仅1:1近景特写可选) "
+            "4_HR标准模式_1024px(1:1快速预览) "
+            "5_直接导回已生成的序列(自动挂好Write与Viewer1)"
         )
+        color_knob = self._add_color_bypass_knob(p, is_logc)
+        p.addSingleLineInput("起始运算帧(填帧号可从中途重算 留空=全片)", "")
+        p.addBooleanCheckBox("完成后打开输出目录", False)
         if not p.show():
             return
 
         choice = str(p.value("运行模式与精度")).strip()
-        if choice.startswith("3_"):
-            if os.name == "nt" and os.path.exists(roto_dir):
-                try:
-                    subprocess.Popen(["explorer.exe", os.path.normpath(roto_dir)])
-                except Exception:
-                    pass
+        start_at_str = str(p.value("起始运算帧(填帧号可从中途重算 留空=全片)")).strip()
+        open_dir_flag = bool(p.value("完成后打开输出目录"))
+        ignore_logc, force_nuke_bake = self._parse_color_panel_choice(p, color_knob)
+        if choice.startswith("5_"):
+            if open_dir_flag:
+                self._open_folder_safe(roto_dir)
             self._import_matanyone2_nodes(roto_dir, prefix_str, engine_title="BiRefNet (2K高清万物)")
             return
 
-        res_val = "2048" if choice.startswith("2_") else "1024"
+        if choice.startswith("4_"):
+            model_type, res_val = "hr", "1024"
+        elif choice.startswith("3_"):
+            model_type, res_val = "hr", "2048"
+        elif choice.startswith("2_"):
+            model_type, res_val = "dynamic", "1536"
+        else:
+            model_type, res_val = "dynamic", "2048"
 
         input_folder = ""
+        f_s, f_e, input_cs = None, None, "auto"
         read_plate = nuke.toNode("Read_Plate")
         if read_plate and read_plate['file'].value():
-            input_folder = os.path.dirname(read_plate['file'].value()).replace('\\', '/')
+            input_folder, f_s, f_e, _, input_cs = self._prepare_ai_input_spec(
+                workarea_dir, read_plate, shot, prefer_linear_exr=False, ignore_logc=ignore_logc, force_nuke_bake=force_nuke_bake
+            )
         if not input_folder or not os.path.exists(input_folder):
-            chosen = nuke.getFilename(f"【选择 Shot {shot} 实拍拆帧图片序列任一张】", "*.png *.jpg *.jpeg *.tif *.tiff")
+            chosen = nuke.getFilename(f"【选择 Shot {shot} 实拍拆帧图片序列任一张】", "*.png *.jpg *.jpeg *.tif *.tiff *.exr *.dpx")
             if not chosen:
                 return
             input_folder = os.path.dirname(chosen).replace('\\', '/')
+            if is_logc and not ignore_logc:
+                input_cs = "logc"
 
         cli_py = os.path.join(self.suite_root, "birefnet/run_birefnet_cli.py").replace('\\', '/')
         cmd = [
@@ -2952,8 +3620,17 @@ class AIMattingDispatcher(object):
             "--input", os.path.normpath(input_folder),
             "--output", os.path.normpath(roto_dir),
             "--prefix", prefix_str,
+            "--model_type", model_type,
             "--res", res_val
         ]
+        cmd.extend(self._build_seq_filter_flags(read_plate, input_folder, f_s, f_e, input_colorspace=input_cs))
+        if start_at_str:
+            try:
+                cmd.extend(["--start_at", str(int(start_at_str))])
+            except Exception:
+                pass
+        if not open_dir_flag:
+            cmd.append("--no_open")
 
         isolated_env = self._get_clean_ai_env(py_exe)
         work_cwd = os.path.normpath(os.path.dirname(cli_py))
@@ -2962,7 +3639,7 @@ class AIMattingDispatcher(object):
             self._import_matanyone2_nodes(roto_dir, prefix_str, engine_title="BiRefNet (2K高清万物)")
 
         self._run_with_live_console(
-            window_title=f"Shot {shot} - BiRefNet 全自动高清抠像进度 - {res_val}px",
+            window_title=f"Shot {shot} - BiRefNet {model_type} 全自动抠像进度 - {res_val}px",
             cmd_list=cmd,
             isolated_env=isolated_env,
             work_cwd=work_cwd,
@@ -2990,13 +3667,17 @@ class AIMattingDispatcher(object):
 
         read_plate = nuke.toNode("Read_Plate")
         default_first_f = int(nuke.root()['first_frame'].value())
+        default_last_f = int(nuke.root()['last_frame'].value())
         if read_plate and 'first' in read_plate.knobs():
             default_first_f = int(read_plate['first'].value())
+        if read_plate and 'last' in read_plate.knobs():
+            default_last_f = int(read_plate['last'].value())
 
         sel_nodes = [n for n in nuke.selectedNodes() if n.Class() in ("Roto", "RotoPaint", "Read", "Merge2", "ChannelMerge")]
 
+        is_logc = self._is_logc_active()
         p = nuke.Panel(f"Shot {shot} - MatAnyone 2 (CVPR 2026) 发丝级目标抠像")
-        p.setWidth(560)
+        p.setWidth(600)
         p.addEnumerationPulldown(
             "运行与首帧模式",
             "1_全自动抠主体(无需画Roto) "
@@ -3004,30 +3685,27 @@ class AIMattingDispatcher(object):
             "3_从主体上挖掉Roto区域(在Garbage_Roto_REMOVE画圈) "
             "4_主体加上Roto模块区域(在Holdout_Roto_KEEP画道具) "
             "5_完全按Roto区域抠像(在Holdout_Roto_KEEP画任意物体) "
-            "6_直接导回已生成的序列(自动挂好Write与Viewer1)"
+            "6_加载外部或PS修好的首帧Mask图(选单张图或选中Read节点_精确跟随) "
+            "7_直接导回已生成的序列(自动挂好Write与Viewer1)"
         )
-        p.addSingleLineInput("起始运算帧(填帧号可从中途补救重算)", str(default_first_f))
+        color_knob = self._add_color_bypass_knob(p, is_logc)
+        anchor_cfg = self._add_anchor_guide_knobs(p, default_first_f, default_last_f)
         p.addSingleLineInput("首帧发丝精修迭代(Warmup)", "10")
         p.addSingleLineInput("边缘软化半径(Erode/Dilate)", "10")
         if not p.show():
             return
 
         choice = str(p.value("运行与首帧模式")).strip()
-        start_f_str = str(p.value("起始运算帧(填帧号可从中途补救重算)")).strip()
+        ignore_logc, force_nuke_bake = self._parse_color_panel_choice(p, color_knob)
+        guide_frame, extra_f_str, guide_only_flag, bidir_flag, open_dir_flag = self._parse_anchor_guide_knobs(
+            p, anchor_cfg, default_first_f
+        )
         warmup_val = str(p.value("首帧发丝精修迭代(Warmup)")).strip() or "10"
         kernel_val = str(p.value("边缘软化半径(Erode/Dilate)")).strip() or "10"
 
-        try:
-            guide_frame = int(start_f_str)
-        except Exception:
-            guide_frame = default_first_f
-
-        if choice.startswith("6_"):
-            if os.name == "nt" and os.path.exists(roto_dir):
-                try:
-                    subprocess.Popen(["explorer.exe", os.path.normpath(roto_dir)])
-                except Exception:
-                    pass
+        if choice.startswith("7_"):
+            if open_dir_flag:
+                self._open_folder_safe(roto_dir)
             self._import_matanyone2_nodes(roto_dir, prefix_str, engine_title="MatAnyone 2 (CVPR 2026)")
             return
 
@@ -3036,50 +3714,37 @@ class AIMattingDispatcher(object):
             "2_": "intersect",
             "3_": "subtract",
             "4_": "union",
-            "5_": "replace"
+            "5_": "replace",
+            "6_": "exact_replace",
         }
         mask_mode = mode_map.get(choice[:2], "auto")
 
         input_folder = ""
+        f_s, f_e, input_cs = None, None, "auto"
         if read_plate and read_plate['file'].value():
-            input_folder = os.path.dirname(read_plate['file'].value()).replace('\\', '/')
+            input_folder, f_s, f_e, _, input_cs = self._prepare_ai_input_spec(
+                workarea_dir, read_plate, shot, prefer_linear_exr=False, ignore_logc=ignore_logc, force_nuke_bake=force_nuke_bake
+            )
+            if f_s is not None:
+                default_first_f, default_last_f = f_s, f_e
         if not input_folder or not os.path.exists(input_folder):
-            chosen = nuke.getFilename(f"【选择 Shot {shot} 实拍拆帧图片序列任一张】", "*.png *.jpg *.jpeg *.tif *.tiff")
+            chosen = nuke.getFilename(f"【选择 Shot {shot} 实拍拆帧图片序列任一张】", "*.png *.jpg *.jpeg *.tif *.tiff *.exr *.dpx")
             if not chosen:
                 return
             input_folder = os.path.dirname(chosen).replace('\\', '/')
+            if is_logc and not ignore_logc:
+                input_cs = "logc"
 
-        first_mask_path = ""
-        if mask_mode != "auto":
-            if sel_nodes:
-                roto_node = sel_nodes[0]
-            elif mask_mode == "subtract":
-                roto_node = nuke.toNode("Garbage_Roto_REMOVE") or nuke.toNode("Holdout_Roto_KEEP")
-            else:
-                roto_node = nuke.toNode("Holdout_Roto_KEEP")
+        if not self._validate_guide_frame_range(guide_frame, f_s, f_e):
+            return
 
-            if not roto_node:
-                nuke.message(
-                    f"你选择了【{choice}】\n\n"
-                    f"未找到 Holdout_Roto_KEEP 或 Garbage_Roto_REMOVE 节点，请先在画布中创建并选中一个 Roto 节点！"
-                )
-                return
+        extra_frames = self._parse_extra_frame_list(extra_f_str, default_first_f, default_last_f, guide_frame)
 
-            first_mask_path = os.path.join(roto_dir, f"_nuke_roto_frame_{guide_frame}.png").replace('\\', '/')
-
-            reformat = nuke.createNode("Reformat", inpanel=False)
-            reformat.setInput(0, roto_node)
-            if read_plate and 'format' in read_plate.knobs():
-                reformat['format'].setValue(read_plate['format'].value())
-
-            w_temp = nuke.createNode("Write", inpanel=False)
-            w_temp.setInput(0, reformat)
-            w_temp['channels'].setValue("alpha")
-            w_temp['file'].setValue(first_mask_path)
-            w_temp['file_type'].setValue("png")
-            nuke.execute(w_temp, guide_frame, guide_frame)
-            nuke.delete(w_temp)
-            nuke.delete(reformat)
+        ok_guide, first_mask_path, extra_json_path = self._resolve_guide_masks(
+            sel_nodes, read_plate, roto_dir, guide_frame, extra_frames, mask_mode, choice, prefix_tag="mat2_roto"
+        )
+        if not ok_guide:
+            return
 
         cli_py = os.path.join(self.suite_root, "matanyone2/run_matanyone2_cli.py").replace('\\', '/')
         cmd = [
@@ -3089,23 +3754,41 @@ class AIMattingDispatcher(object):
             "--output", os.path.normpath(roto_dir),
             "--mask_mode", mask_mode,
             "--guide_engine", "birefnet",
+            "--guide_res", "2048",
             "--prefix", prefix_str,
             "--warmup", warmup_val,
             "--erode_kernel", kernel_val,
             "--dilate_kernel", kernel_val,
             "--start_at", str(guide_frame)
         ]
+        cmd.extend(self._build_seq_filter_flags(read_plate, input_folder, f_s, f_e, input_colorspace=input_cs))
+        if bidir_flag:
+            cmd.append("--bidirectional")
+        if guide_only_flag:
+            cmd.append("--guide_only")
+        if not open_dir_flag:
+            cmd.append("--no_open")
         if first_mask_path and os.path.exists(first_mask_path):
             cmd.extend(["--mask", os.path.normpath(first_mask_path)])
+        if extra_json_path and os.path.exists(extra_json_path):
+            cmd.extend(["--extra_masks", os.path.normpath(extra_json_path)])
 
         isolated_env = self._get_clean_ai_env(py_exe)
         work_cwd = os.path.normpath(os.path.dirname(cli_py))
+        guided_preview_file = os.path.join(roto_dir, f"_guided_frame_{guide_frame}_mask.png").replace('\\', '/')
 
         def _on_finished():
-            self._import_matanyone2_nodes(roto_dir, prefix_str, engine_title="MatAnyone 2 (CVPR 2026)")
+            self._import_matanyone2_nodes(
+                roto_dir,
+                prefix_str,
+                engine_title="MatAnyone 2 (CVPR 2026)",
+                preview_guide_frame=(guide_frame if guide_only_flag else None),
+                guided_mask_file=guided_preview_file,
+            )
 
+        title_suffix = " - 首帧2秒预览" if guide_only_flag else ""
         self._run_with_live_console(
-            window_title=f"Shot {shot} - MatAnyone 2 实时抠像进度",
+            window_title=f"Shot {shot} - MatAnyone 2 实时抠像进度{title_suffix}",
             cmd_list=cmd,
             isolated_env=isolated_env,
             work_cwd=work_cwd,
@@ -3133,13 +3816,25 @@ class AIMattingDispatcher(object):
 
         read_plate = nuke.toNode("Read_Plate")
         default_first_f = int(nuke.root()['first_frame'].value())
+        default_last_f = int(nuke.root()['last_frame'].value())
         if read_plate and 'first' in read_plate.knobs():
             default_first_f = int(read_plate['first'].value())
+        if read_plate and 'last' in read_plate.knobs():
+            default_last_f = int(read_plate['last'].value())
 
         sel_nodes = [n for n in nuke.selectedNodes() if n.Class() in ("Roto", "RotoPaint", "Read", "Merge2", "ChannelMerge")]
 
+        has_sam3 = self._check_sam3_ckpt_available()
+        variant_opts = (
+            "1_SAM2.1_Base+(高精度发丝细节_30FPS_推荐) "
+            "2_SAM2.1_Tiny(极速预览_40FPS_超低显存)"
+        )
+        if has_sam3:
+            variant_opts += " 3_SAM3_升级权重(已检测到SAM3)"
+
+        is_logc = self._is_logc_active()
         p = nuke.Panel(f"Shot {shot} - SAM2Matting (ECCV 2026) 万物发丝级跟踪抠像")
-        p.setWidth(560)
+        p.setWidth(600)
         p.addEnumerationPulldown(
             "运行与首帧模式",
             "1_全自动抠主体(无需画Roto) "
@@ -3147,34 +3842,32 @@ class AIMattingDispatcher(object):
             "3_从主体上挖掉Roto区域(在Garbage_Roto_REMOVE画圈) "
             "4_主体加上Roto模块区域(在Holdout_Roto_KEEP画道具) "
             "5_原生框选锁定任意物体(在Holdout_Roto_KEEP随手画圈即自动贴合边缘) "
-            "6_直接导回已生成的序列(自动挂好Write与Viewer1)"
+            "6_加载外部或PS修好的首帧Mask图(选单张图或选中Read节点_精确跟随) "
+            "7_直接导回已生成的序列(自动挂好Write与Viewer1)"
         )
-        p.addEnumerationPulldown(
-            "SAM2Matting模型规格",
-            "1_SAM2.1_Base+(高精度发丝细节_30FPS_推荐) "
-            "2_SAM2.1_Tiny(极速预览_40FPS_超低显存)"
-        )
-        p.addSingleLineInput("起始运算帧(填帧号可从中途补救重算)", str(default_first_f))
+        p.addEnumerationPulldown("SAM2Matting模型规格", variant_opts)
+        color_knob = self._add_color_bypass_knob(p, is_logc)
+        anchor_cfg = self._add_anchor_guide_knobs(p, default_first_f, default_last_f)
         if not p.show():
             return
 
         choice = str(p.value("运行与首帧模式")).strip()
         variant_choice = str(p.value("SAM2Matting模型规格")).strip()
-        start_f_str = str(p.value("起始运算帧(填帧号可从中途补救重算)")).strip()
+        ignore_logc, force_nuke_bake = self._parse_color_panel_choice(p, color_knob)
+        guide_frame, extra_f_str, guide_only_flag, bidir_flag, open_dir_flag = self._parse_anchor_guide_knobs(
+            p, anchor_cfg, default_first_f
+        )
 
-        variant_val = "tiny" if variant_choice.startswith("2_") else "base_plus"
+        if variant_choice.startswith("3_"):
+            variant_val = "sam3"
+        elif variant_choice.startswith("2_"):
+            variant_val = "tiny"
+        else:
+            variant_val = "base_plus"
 
-        try:
-            guide_frame = int(start_f_str)
-        except Exception:
-            guide_frame = default_first_f
-
-        if choice.startswith("6_"):
-            if os.name == "nt" and os.path.exists(roto_dir):
-                try:
-                    subprocess.Popen(["explorer.exe", os.path.normpath(roto_dir)])
-                except Exception:
-                    pass
+        if choice.startswith("7_"):
+            if open_dir_flag:
+                self._open_folder_safe(roto_dir)
             self._import_matanyone2_nodes(roto_dir, prefix_str, engine_title="SAM2Matting (ECCV 2026)")
             return
 
@@ -3183,50 +3876,37 @@ class AIMattingDispatcher(object):
             "2_": "intersect",
             "3_": "subtract",
             "4_": "union",
-            "5_": "replace"
+            "5_": "replace",
+            "6_": "exact_replace",
         }
         mask_mode = mode_map.get(choice[:2], "auto")
 
         input_folder = ""
+        f_s, f_e, input_cs = None, None, "auto"
         if read_plate and read_plate['file'].value():
-            input_folder = os.path.dirname(read_plate['file'].value()).replace('\\', '/')
+            input_folder, f_s, f_e, _, input_cs = self._prepare_ai_input_spec(
+                workarea_dir, read_plate, shot, prefer_linear_exr=False, ignore_logc=ignore_logc, force_nuke_bake=force_nuke_bake
+            )
+            if f_s is not None:
+                default_first_f, default_last_f = f_s, f_e
         if not input_folder or not os.path.exists(input_folder):
-            chosen = nuke.getFilename(f"【选择 Shot {shot} 实拍拆帧图片序列任一张】", "*.png *.jpg *.jpeg *.tif *.tiff")
+            chosen = nuke.getFilename(f"【选择 Shot {shot} 实拍拆帧图片序列任一张】", "*.png *.jpg *.jpeg *.tif *.tiff *.exr *.dpx")
             if not chosen:
                 return
             input_folder = os.path.dirname(chosen).replace('\\', '/')
+            if is_logc and not ignore_logc:
+                input_cs = "logc"
 
-        first_mask_path = ""
-        if mask_mode != "auto":
-            if sel_nodes:
-                roto_node = sel_nodes[0]
-            elif mask_mode == "subtract":
-                roto_node = nuke.toNode("Garbage_Roto_REMOVE") or nuke.toNode("Holdout_Roto_KEEP")
-            else:
-                roto_node = nuke.toNode("Holdout_Roto_KEEP")
+        if not self._validate_guide_frame_range(guide_frame, f_s, f_e):
+            return
 
-            if not roto_node:
-                nuke.message(
-                    f"你选择了【{choice}】\n\n"
-                    f"未找到 Holdout_Roto_KEEP 或 Garbage_Roto_REMOVE 节点，请先在画布中创建并选中一个 Roto 节点！"
-                )
-                return
+        extra_frames = self._parse_extra_frame_list(extra_f_str, default_first_f, default_last_f, guide_frame)
 
-            first_mask_path = os.path.join(roto_dir, f"_nuke_roto_frame_{guide_frame}.png").replace('\\', '/')
-
-            reformat = nuke.createNode("Reformat", inpanel=False)
-            reformat.setInput(0, roto_node)
-            if read_plate and 'format' in read_plate.knobs():
-                reformat['format'].setValue(read_plate['format'].value())
-
-            w_temp = nuke.createNode("Write", inpanel=False)
-            w_temp.setInput(0, reformat)
-            w_temp['channels'].setValue("alpha")
-            w_temp['file'].setValue(first_mask_path)
-            w_temp['file_type'].setValue("png")
-            nuke.execute(w_temp, guide_frame, guide_frame)
-            nuke.delete(w_temp)
-            nuke.delete(reformat)
+        ok_guide, first_mask_path, extra_json_path = self._resolve_guide_masks(
+            sel_nodes, read_plate, roto_dir, guide_frame, extra_frames, mask_mode, choice, prefix_tag="sam2mat_roto"
+        )
+        if not ok_guide:
+            return
 
         cli_py = os.path.join(self.suite_root, "sam2matting/run_sam2matting_cli.py").replace('\\', '/')
         cmd = [
@@ -3235,21 +3915,206 @@ class AIMattingDispatcher(object):
             "--input", os.path.normpath(input_folder),
             "--output", os.path.normpath(roto_dir),
             "--mask_mode", mask_mode,
+            "--guide_engine", "birefnet",
+            "--guide_res", "2048",
             "--variant", variant_val,
             "--prefix", prefix_str,
             "--start_at", str(guide_frame)
         ]
+        cmd.extend(self._build_seq_filter_flags(read_plate, input_folder, f_s, f_e, input_colorspace=input_cs))
+        if bidir_flag:
+            cmd.append("--bidirectional")
+        if guide_only_flag:
+            cmd.append("--guide_only")
+        if not open_dir_flag:
+            cmd.append("--no_open")
         if first_mask_path and os.path.exists(first_mask_path):
             cmd.extend(["--mask", os.path.normpath(first_mask_path)])
+        if extra_json_path and os.path.exists(extra_json_path):
+            cmd.extend(["--extra_masks", os.path.normpath(extra_json_path)])
+
+        isolated_env = self._get_clean_ai_env(py_exe)
+        work_cwd = os.path.normpath(os.path.dirname(cli_py))
+        guided_preview_file = os.path.join(roto_dir, f"_guided_frame_{guide_frame}_mask.png").replace('\\', '/')
+
+        def _on_finished():
+            self._import_matanyone2_nodes(
+                roto_dir,
+                prefix_str,
+                engine_title="SAM2Matting (ECCV 2026)",
+                preview_guide_frame=(guide_frame if guide_only_flag else None),
+                guided_mask_file=guided_preview_file,
+            )
+
+        title_suffix = " - 首帧2秒预览" if guide_only_flag else ""
+        self._run_with_live_console(
+            window_title=f"Shot {shot} - SAM2Matting 实时抠像进度 - {variant_val}{title_suffix}",
+            cmd_list=cmd,
+            isolated_env=isolated_env,
+            work_cwd=work_cwd,
+            out_dir=roto_dir,
+            on_success_cb=_on_finished
+        )
+
+    # =========================================================================
+    # 引擎 4: CorridorKey 2.0 蓝/绿幕神经解混抠像 (Linear FG + 16-bit Alpha)
+    # =========================================================================
+    def execute_corridorkey_keying(self):
+        pipe = LiangLiangNukePipeline()
+        ep, shot, workarea_dir, _ = pipe.get_current_pipeline_context()
+        if not workarea_dir:
+            return
+
+        py_exe = self._get_python_exe()
+        if not py_exe or not os.path.exists(py_exe):
+            nuke.message("未检测到 [AI_VFX_Pipeline_Suite/python_embeded] 便携沙盒！")
+            return
+
+        ck_root = os.path.join(self.suite_root, "corridorkey").replace('\\', '/')
+        req_weights = [
+            os.path.join(ck_root, "weights/corridorkey_v2.safetensors"),
+            os.path.join(ck_root, "weights/foundation_stats.safetensors"),
+            os.path.join(ck_root, "vfms/cradio/C-RADIOv4-SO400M/model.safetensors"),
+            os.path.join(ck_root, "vfms/moge/model.pt"),
+            os.path.join(ck_root, "vfms/rvm/pretrain_rvm_small16_256_204031069.npz"),
+        ]
+        missing = [os.path.normpath(w) for w in req_weights if not os.path.exists(w)]
+        if missing:
+            nuke.message(
+                "未检测到完整的 CorridorKey 2.0 本地模型权重，缺失文件：\n"
+                + "\n".join(missing[:5])
+                + f"\n\n请先运行：\n{os.path.normpath(ck_root)}\\scripts\\download_weights.py"
+            )
+            return
+
+        roto_dir = os.path.join(workarea_dir, "roto", "corridorkey").replace('\\', '/')
+        os.makedirs(roto_dir, exist_ok=True)
+        prefix_str = f"ck2_{shot}"
+
+        read_plate = nuke.toNode("Read_Plate")
+        default_first_f = int(nuke.root()['first_frame'].value())
+        default_last_f = int(nuke.root()['last_frame'].value())
+        if read_plate and 'first' in read_plate.knobs():
+            default_first_f = int(read_plate['first'].value())
+        if read_plate and 'last' in read_plate.knobs():
+            default_last_f = int(read_plate['last'].value())
+
+        sel_nodes = [n for n in nuke.selectedNodes() if n.Class() in ("Roto", "RotoPaint", "Read", "Merge2", "ChannelMerge")]
+
+        is_logc = self._is_logc_active()
+        p = nuke.Panel(f"Shot {shot} - CorridorKey 2.0 蓝绿幕神经解混抠像")
+        p.setWidth(620)
+        p.addEnumerationPulldown(
+            "运行与引导模式",
+            "1_原生蓝绿幕自动解混(No-Hint推荐_极速不漏人) "
+            "2_BiRefNet原比例首帧引导+解混(背景有大量非幕布杂物选用) "
+            "3_全帧BiRefNet原比例防穿帮+解混(动态强干扰背景选用) "
+            "4_只保留Roto圈内主体(Holdout_Roto_KEEP) "
+            "5_从主体挖掉Roto穿帮区(Garbage_Roto_REMOVE) "
+            "6_主体加上Roto道具(Holdout_Roto_KEEP) "
+            "7_完全按Roto区域抠像(Holdout_Roto_KEEP) "
+            "8_直接导回已生成的序列(Alpha+解混Linear_FG)"
+        )
+        color_knob = self._add_color_bypass_knob(p, is_logc)
+        p.addSingleLineInput("起始运算帧(填帧号可从中途补救重算)", str(default_first_f))
+        p.addSingleLineInput("额外关键帧(逗号分隔如1025,1050 可选)", "")
+        p.addBooleanCheckBox("低显存分块模式(2K以上长镜头或同时开UE5建议勾选)", True)
+        p.addBooleanCheckBox("完成后打开输出目录", False)
+        if not p.show():
+            return
+
+        choice = str(p.value("运行与引导模式")).strip()
+        ignore_logc, force_nuke_bake = self._parse_color_panel_choice(p, color_knob)
+        start_f_str = str(p.value("起始运算帧(填帧号可从中途补救重算)")).strip()
+        extra_f_str = str(p.value("额外关键帧(逗号分隔如1025,1050 可选)")).strip()
+        low_vram = bool(p.value("低显存分块模式(2K以上长镜头或同时开UE5建议勾选)"))
+        open_dir_flag = bool(p.value("完成后打开输出目录"))
+
+        try:
+            guide_frame = int(start_f_str)
+        except Exception:
+            guide_frame = default_first_f
+
+        if choice.startswith("8_"):
+            if open_dir_flag:
+                self._open_folder_safe(roto_dir)
+            self._import_matanyone2_nodes(roto_dir, prefix_str, engine_title="CorridorKey 2.0 (蓝绿幕解混)")
+            return
+
+        cfg_map = {
+            "1_": ("none", "none"),
+            "2_": ("auto", "first"),
+            "3_": ("auto", "full"),
+            "4_": ("intersect", "full"),
+            "5_": ("subtract", "full"),
+            "6_": ("union", "full"),
+            "7_": ("replace", "full"),
+        }
+        mask_mode, hint_seq_mode = cfg_map.get(choice[:2], ("none", "none"))
+
+        input_folder = ""
+        f_s, f_e, input_cs = None, None, "auto"
+        is_linear_exr = False
+        if read_plate and read_plate['file'].value():
+            input_folder, f_s, f_e, is_linear_exr, input_cs = self._prepare_ai_input_spec(
+                workarea_dir, read_plate, shot, prefer_linear_exr=True, ignore_logc=ignore_logc, force_nuke_bake=force_nuke_bake
+            )
+            if f_s is not None:
+                default_first_f, default_last_f = f_s, f_e
+        if not input_folder or not os.path.exists(input_folder):
+            chosen = nuke.getFilename(f"【选择 Shot {shot} 实拍序列任一张】", "*.exr *.png *.jpg *.jpeg *.tif *.tiff *.dpx")
+            if not chosen:
+                return
+            input_folder = os.path.dirname(chosen).replace('\\', '/')
+            if is_logc and not ignore_logc:
+                input_cs = "logc"
+                is_linear_exr = True
+            elif os.path.splitext(chosen)[1].lower() in (".exr", ".sxr"):
+                is_linear_exr = True
+
+        extra_frames = self._parse_extra_frame_list(extra_f_str, default_first_f, default_last_f, guide_frame)
+
+        ok_guide, first_mask_path, extra_json_path = self._resolve_guide_masks(
+            sel_nodes, read_plate, roto_dir, guide_frame, extra_frames,
+            mask_mode if mask_mode in ("intersect", "subtract", "union", "replace") else "none",
+            choice, prefix_tag="ck2_roto"
+        )
+        if not ok_guide:
+            return
+
+        cli_py = os.path.join(self.suite_root, "corridorkey/run_corridorkey_cli.py").replace('\\', '/')
+        cmd = [
+            os.path.normpath(py_exe),
+            os.path.normpath(cli_py),
+            "--input", os.path.normpath(input_folder),
+            "--output", os.path.normpath(roto_dir),
+            "--mask_mode", mask_mode,
+            "--hint_seq_mode", hint_seq_mode,
+            "--guide_engine", "birefnet",
+            "--guide_res", "1536",
+            "--prefix", prefix_str,
+            "--start_at", str(guide_frame)
+        ]
+        cmd.extend(self._build_seq_filter_flags(read_plate, input_folder, f_s, f_e, input_colorspace=input_cs))
+        if is_linear_exr:
+            cmd.append("--frame_dir_linear")
+        if low_vram:
+            cmd.append("--low_vram")
+        if not open_dir_flag:
+            cmd.append("--no_open")
+        if first_mask_path and os.path.exists(first_mask_path):
+            cmd.extend(["--mask", os.path.normpath(first_mask_path)])
+        if extra_json_path and os.path.exists(extra_json_path):
+            cmd.extend(["--extra_masks", os.path.normpath(extra_json_path)])
 
         isolated_env = self._get_clean_ai_env(py_exe)
         work_cwd = os.path.normpath(os.path.dirname(cli_py))
 
         def _on_finished():
-            self._import_matanyone2_nodes(roto_dir, prefix_str, engine_title="SAM2Matting (ECCV 2026)")
+            self._import_matanyone2_nodes(roto_dir, prefix_str, engine_title="CorridorKey 2.0 (蓝/绿幕解混)")
 
         self._run_with_live_console(
-            window_title=f"Shot {shot} - SAM2Matting 实时抠像进度 - {variant_val}",
+            window_title=f"Shot {shot} - CorridorKey 2.0 解混抠像进度 - {hint_seq_mode}",
             cmd_list=cmd,
             isolated_env=isolated_env,
             work_cwd=work_cwd,
@@ -3431,3 +4296,7 @@ def show_ai_sam2_menu():
 def show_ai_sam2matting_menu():
     dispatcher = AIMattingDispatcher()
     dispatcher.execute_sam2matting_tracking()
+
+def show_ai_corridorkey_menu():
+    dispatcher = AIMattingDispatcher()
+    dispatcher.execute_corridorkey_keying()
